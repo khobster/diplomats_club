@@ -18,7 +18,6 @@ const AIRPORTS = [
 ];
 const BUSY = ["JFK","ATL","ORD","DFW","LAX","DEN","CLT","LAS","EWR","MCO","SEA","SFO","MIA"];
 
-const CHIPS = [25, 50, 100, 250, 500];
 const SOLO_START = { E: 2500, K: 1000 };   // Earl has deep pockets
 const ROOM_START = { E: 1000, K: 1000 };
 const POLL_MS = 10_000;
@@ -117,7 +116,6 @@ const LINES = {
     idle: ["You know these lounge cashews are free, right?","I could live here, Earl. I could LIVE here.","Earl, you ever think about the people on these planes?"],
   }
 };
-const TAUNTS = ["Pay up!","Get the gear down!","That's a crooked runway.","Double or nothing?","Giddyup!"];
 
 function line(seat, key, vars={}){
   const t = pick1(LINES[seat][key] || [""]);
@@ -167,123 +165,119 @@ async function commit(patch){
   render();
 }
 
-/* =================== sprites + speech =================== */
-const sprite = { E:{ frame:0, talkUntil:0 }, K:{ frame:0, talkUntil:0 } };
+/* =================== Earl + Kessler talk in an NES text box =================== */
+// One box, one speaker at a time: lines queue up and type out letter by letter.
+const talkQ = [];
+let talking = null;      // { seat, text, start, until }
+let tickN = 0;
+const sprite = { E:{ frame:0 }, K:{ frame:0 } };
 function say(seat, text, ms){
   if (!text) return;
-  const el = $(seat === "E" ? "sayE" : "sayK");
-  el.textContent = text;
-  el.classList.remove("flip"); void el.offsetWidth; el.classList.add("flip");
-  sprite[seat].talkUntil = Date.now() + (ms || clamp(text.length*55, 1200, 3600));
+  talkQ.push({ seat, text: text.toUpperCase(), ms });
+  if (talkQ.length > 3) talkQ.splice(0, talkQ.length - 3);   // never fall far behind the action
   banterState.lastSay = Date.now();
 }
 function spriteTick(){
   const now = Date.now();
+  tickN++;
+  if (!talking || now > talking.until){
+    talking = null;
+    const next = talkQ.shift();
+    if (next) talking = { ...next, start: now, until: now + (next.ms || clamp(next.text.length*45 + 1600, 2400, 5200)) };
+  }
+  const box = $("dialog");
+  if (talking){
+    const shown = Math.floor((now - talking.start) / 28);
+    if (!box.classList.contains("show") || box.dataset.seat !== talking.seat){
+      box.className = "dialog show " + talking.seat; box.dataset.seat = talking.seat;
+      $("dlgName").textContent = talking.seat === "E" ? "EARL" : "KESSLER";
+    }
+    $("dlgText").textContent = talking.text.slice(0, shown);
+  } else if (box.classList.contains("show")){
+    box.className = "dialog";
+  }
   for (const s of ["E","K"]){
-    const el = $(s === "E" ? "spriteE" : "spriteK");
-    const talking = now < sprite[s].talkUntil;
-    const sheet = talking ? CAST[s].talk : CAST[s].idle;
-    if (el.dataset.sheet !== sheet){ el.style.backgroundImage = `url(${sheet})`; el.dataset.sheet = sheet; }
-    // talking flaps fast; idle mostly holds frame 0 with an occasional fidget
-    if (talking) sprite[s].frame = (sprite[s].frame + 1) % 4;
-    else sprite[s].frame = Math.random() < 0.06 ? 1 + Math.floor(Math.random()*3) : 0;
-    const size = el.offsetWidth || 96;
-    el.style.backgroundPosition = `-${sprite[s].frame*size}px 0`;
+    const face = $(s === "E" ? "guyE" : "guyK").querySelector(".face");
+    const mouth = talking?.seat === s && now < talking.start + talking.text.length*28 + 200;
+    const sheet = mouth ? CAST[s].talk : CAST[s].idle;
+    if (face.dataset.sheet !== sheet){ face.style.backgroundImage = `url(${sheet})`; face.dataset.sheet = sheet; }
+    if (tickN % 2 === 0) sprite[s].frame = mouth ? (sprite[s].frame + 1) % 4 : (Math.random() < 0.04 ? 1 + Math.floor(Math.random()*3) : 0);
+    face.style.backgroundPosition = `${sprite[s].frame * 100/3}% 0`;
   }
 }
 
-/* =================== sound (tiny WebAudio chime, no files) =================== */
+/* =================== 8-bit sound (square waves, no files) =================== */
 let audio = null;
 function chime(kind="ding"){
   try{
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
-    const notes = kind === "win" ? [659, 784, 1047] : kind === "lose" ? [392, 330] : [784, 622];
+    const notes = kind === "win" ? [523, 659, 784, 1047] : kind === "lose" ? [392, 330, 262] : [784, 988];
     notes.forEach((f,i)=>{
       const o = audio.createOscillator(), g = audio.createGain();
-      o.type = "sine"; o.frequency.value = f;
-      const t = audio.currentTime + i*0.28;
-      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.18, t+0.02); g.gain.exponentialRampToValueAtTime(0.0001, t+0.9);
-      o.connect(g).connect(audio.destination); o.start(t); o.stop(t+1);
+      o.type = "square"; o.frequency.value = f;
+      const t = audio.currentTime + i*0.12;
+      g.gain.setValueAtTime(0.06, t); g.gain.setValueAtTime(0.0001, t+0.11);
+      o.connect(g).connect(audio.destination); o.start(t); o.stop(t+0.12);
     });
   }catch{}
 }
-function moment(title, sub, ms=2600){
-  const el = document.createElement("div"); el.className = "moment";
-  el.innerHTML = `<div class="card"><h2>${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ""}</div>`;
-  document.body.appendChild(el); setTimeout(()=>el.remove(), ms);
-}
 
-/* =================== map =================== */
-let M = null;
-function initMap(){
-  const map = L.map("map", { zoomControl:true, attributionControl:true, worldCopyJump:true }).setView([39,-96], 4);
-  // Esri dark gray canvas: free, no key, attribution required
-  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
-    maxZoom: 16, attribution:"Tiles &copy; Esri"
-  }).addTo(map);
-  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", {
-    maxZoom: 16, opacity:.7
-  }).addTo(map);
-  const apt = L.marker([0,0], { icon: L.divIcon({ className:"apt-ico", html:"<div></div>", iconSize:[16,16], iconAnchor:[8,8] }), interactive:false }).addTo(map);
-  apt.bindTooltip("", { permanent:true, direction:"right", className:"apt-label", offset:[10,0] });
-  M = { map, apt, board:L.layerGroup().addTo(map), race:{}, userMoved:false, lastFitKey:"" };
-  map.on("dragstart", ()=>{ M.userMoved = true; });
-  map.getContainer().addEventListener("wheel", ()=>{ M.userMoved = true; }, { passive:true });
-  const Recenter = L.Control.extend({ onAdd(){ const b = L.DomUtil.create("button","btn"); b.textContent="Recenter"; b.style.cssText="padding:5px 9px;font-size:11px"; L.DomEvent.on(b,"click",(ev)=>{ L.DomEvent.stop(ev); M.userMoved=false; M.lastFitKey=""; fitMap(true); }); return b; } });
-  new Recenter({ position:"topright" }).addTo(map);
+/* =================== the sky: banner + planes =================== */
+let bannerHold = 0;
+function moment(title, sub, ms=2800){
+  const b = $("banner");
+  b.className = "banner big";
+  b.innerHTML = esc(title) + (sub ? `<div style="font-size:10px;color:#fcfcfc;margin-top:10px">${esc(sub)}</div>` : "");
+  bannerHold = Date.now() + ms;
 }
-function planeIcon(color, track, small){
-  const sz = small ? 20 : 30;
-  return L.divIcon({
-    className:"plane-ico", iconSize:[sz,sz], iconAnchor:[sz/2,sz/2],
-    html:`<div style="transform:rotate(${Math.round(track||0)}deg);width:${sz}px;height:${sz}px"><svg viewBox="0 0 64 64" style="width:${sz}px;height:${sz}px"><path d="M32 3c2.2 0 3.6 2.6 3.6 6.5V24l22 13v5.5l-22-6.6v13.6l7 5.4V59L32 56l-10.6 3v-4.1l7-5.4V35.9l-22 6.6V37l22-13V9.5C28.4 5.6 29.8 3 32 3z" fill="${color}" stroke="#000" stroke-width="2" stroke-linejoin="round"/></svg></div>`
-  });
+function setBanner(t){
+  if (Date.now() < bannerHold) return;
+  const b = $("banner");
+  if (b.className !== "banner") b.className = "banner";
+  if (b.textContent !== (t || "")) b.textContent = t || "";
 }
-const SEAT_COLOR = { E:"#f2c14e", K:"#5fd3a6" };
-function airportLL(){ const a = G.board?.airport; return a ? [a.lat, a.lon] : null; }
+const setStatus = setBanner;
 
-function fitMap(force){
-  if (!M || (M.userMoved && !force)) return;
-  const apt = airportLL(); if (!apt) return;
-  const pts = [apt];
-  if (G.phase === "racing" || G.phase === "done"){
-    for (const s of ["E","K"]){ const p = live[s] || G.picks[s]; if (p) pts.push([p.lat, p.lon]); }
-  } else {
-    (G.board?.flights || []).forEach(f=> pts.push([f.lat, f.lon]));
-  }
-  const key = G.phase + "|" + pts.length + "|" + (G.board?.updatedAt||0) + "|" + (G.race?.startedAt||0);
-  if (!force && key === M.lastFitKey) return;
-  M.lastFitKey = key;
-  M.map.fitBounds(L.latLngBounds(pts).pad(0.18), { animate:false, maxZoom:9 });
+const SEAT_COLOR = { E:"#f8b800", K:"#f83800" };
+function planeSVG(color){
+  return `<svg viewBox="0 0 16 8" aria-hidden="true">
+    <rect x="1" y="0" width="2" height="4" fill="${color}"/>
+    <rect x="1" y="3" width="13" height="3" fill="#fcfcfc"/>
+    <rect x="14" y="4" width="2" height="2" fill="#fcfcfc"/>
+    <rect x="1" y="5" width="15" height="1" fill="#7c7c7c"/>
+    <rect x="5" y="6" width="5" height="2" fill="${color}"/>
+    <rect x="5" y="4" width="1" height="1" fill="#0058f8"/><rect x="7" y="4" width="1" height="1" fill="#0058f8"/>
+    <rect x="9" y="4" width="1" height="1" fill="#0058f8"/><rect x="11" y="4" width="1" height="1" fill="#0058f8"/>
+    <rect x="14" y="4" width="1" height="1" fill="#000"/>
+  </svg>`;
 }
-function drawBoardOnMap(){
-  if (!M) return;
-  const apt = airportLL();
-  if (apt){ M.apt.setLatLng(apt); M.apt.setTooltipContent(G.board.airport.iata); }
-  M.board.clearLayers();
-  if (G.phase === "racing" || G.phase === "done") return;
-  for (const f of (G.board?.flights || [])){
-    const owner = ["E","K"].find(s=> G.picks[s]?.hex === f.hex);
-    const color = owner ? SEAT_COLOR[owner] : "#8a7b68";
-    L.marker([f.lat, f.lon], { icon: planeIcon(color, f.track, !owner), interactive:false }).addTo(M.board);
-    if (owner && apt) L.polyline([[f.lat,f.lon], apt], { color, weight:2, dashArray:"4 6", opacity:.8 }).addTo(M.board);
+function hidePlanes(){ for (const s of ["E","K"]){ const el = $("plane"+s); el.style.display = "none"; el.dataset.built = ""; } }
+/* x = how much of its trip is done, y = altitude; the runway sits at the right */
+function placePlane(s){
+  const el = $("plane"+s), f = G.picks[s];
+  if (!f || !G.board?.airport || !["line","racing","done","over"].includes(G.phase)){ el.style.display = "none"; return; }
+  if (!el.dataset.built){
+    el.innerHTML = planeSVG(SEAT_COLOR[s]) + `<span class="tag" style="color:${SEAT_COLOR[s]};${s === "K" ? "top:auto;bottom:-12px" : ""}"></span>`;
+    el.dataset.built = "1";
   }
-}
-function ensureRaceLayers(){
-  for (const s of ["E","K"]){
-    if (M.race[s]) continue;
-    const color = SEAT_COLOR[s];
-    M.race[s] = {
-      trail: L.polyline([], { color, weight:3, opacity:.9 }).addTo(M.map),
-      aim: L.polyline([], { color, weight:1.5, dashArray:"4 6", opacity:.6 }).addTo(M.map),
-      plane: L.marker([0,0], { icon: planeIcon(color, 0), interactive:false, zIndexOffset:1000 }).addTo(M.map),
-      lastTrack: null,
-    };
+  el.querySelector(".tag").textContent = `${shortName(s)} ${f.flight}`;
+  el.style.display = "block";
+  const p = live[s] || { ...f, at: Date.now(), agl: f.alt };
+  const landed = G.result?.winner === s || p.landed;
+  let x, y, pitch = 0;
+  if (landed){ x = 196; y = 107; }
+  else {
+    const a = G.board.airport, pos = project(p);
+    const dist = nm(pos[0], pos[1], a.lat, a.lon);
+    const sd = Math.max(G.race?.startDist?.[s] || f.distNm || 1, 1);
+    // across the picture window: far left is where it started, the runway threshold is at x=140
+    x = 40 + clamp(1 - dist/sd, 0, 1) * (140 - 40);
+    y = 105 - Math.pow(clamp((p.agl ?? p.alt ?? 0)/40000, 0, 1), 0.6) * 90;
+    pitch = (p.baroRate || 0) < -300 ? 8 : 0;
   }
-}
-function clearRaceLayers(){
-  for (const s of ["E","K"]){ const R = M?.race[s]; if (R){ R.trail.remove(); R.aim.remove(); R.plane.remove(); } }
-  if (M) M.race = {};
+  el.style.left = (x/256*100) + "%";
+  el.style.top = (y/192*100) + "%";
+  el.querySelector("svg").style.transform = `rotate(${pitch}deg)`;
 }
 
 /* =================== arrivals board =================== */
@@ -309,7 +303,7 @@ async function newRound({ auto=false, airport } = {}){
   stopPolling();
   const code = airport || G.airport || "JFK";
   live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 };
-  if (M) clearRaceLayers();
+  hidePlanes();
   await commit({ phase:"loading", airport:code, picks:{E:null,K:null}, odds:null, race:null, result:null });
   const board = await loadBoard(code, { auto });
   if (!board){
@@ -412,7 +406,7 @@ function startPolling(){
   if (pollTimer) return;
   const run = async ()=>{
     if (G.phase !== "racing"){ stopPolling(); return; }
-    try{ await pollRace(); }catch(e){ console.warn("[DL] poll", e.message); $("radarSub").textContent = "feed hiccup, retrying"; }
+    try{ await pollRace(); }catch(e){ console.warn("[DL] poll", e.message); }
   };
   run();
   pollTimer = setInterval(run, POLL_MS);
@@ -422,7 +416,6 @@ function stopPolling(){ if (pollTimer){ clearInterval(pollTimer); pollTimer = nu
 async function pollRace(){
   const t = await trackNow();
   const now = Date.now();
-  $("radarSub").textContent = "live ADS-B · updated " + new Date().toLocaleTimeString([], { hour:"numeric", minute:"2-digit", second:"2-digit" });
   const status = {};
   for (const s of ["E","K"]){
     const p = t[s];
@@ -578,194 +571,159 @@ function earlThink(){
 }
 
 /* =================== rendering =================== */
-function setStatus(t){ $("status").textContent = t; }
+const BETS = [25, 50, 100, 250, 500, 1000, 2500];
+const mins = (m)=> Number.isFinite(m) ? `${Math.max(1, Math.round(m))} MIN` : "? MIN";
+const miles = (n)=> Math.round(n * 1.15078);
+const me = ()=> mode === "solo" ? "K" : mySeat;
+function shortName(s){ return mode === "solo" ? (s === "E" ? "EARL" : "YOU") : (s === "E" ? "EARL" : "KESS"); }
+function seatName(s){
+  if (mode === "solo") return s === "E" ? "EARL" : "YOU";
+  return (s === "E" ? "EARL" : "KESSLER") + (s === mySeat ? " (YOU)" : "");
+}
+function possessive(s){ return seatName(s) === "YOU" ? "YOUR" : seatName(s).replace(" (YOU)","") + "'S"; }
+function winAmount(s){ return s === G.odds?.fav ? G.bet : Math.round(G.bet * (G.odds?.mult || 1)); }
+
 function render(){
-  // header + bankrolls
   const sel = $("airportSel");
   if (sel.value !== G.airport) sel.value = G.airport;
   const canSwitch = (G.phase === "picking" && !G.picks.E && !G.picks.K) || G.phase === "done" || G.phase === "over";
   sel.disabled = !canSwitch || (mode === "room" && !mySeat);
+  $("aptLabel").textContent = G.board?.airport?.iata || G.airport;
+  $("hudNameE").textContent = seatName("E");
+  $("hudNameK").textContent = seatName("K");
   $("bankE").textContent = money(G.bank.E);
   $("bankK").textContent = money(G.bank.K);
-  $("bankE").style.color = G.bank.E < (mode==="solo"?SOLO_START.E:ROOM_START.E) ? "var(--bad)" : "var(--good)";
-  $("bankK").style.color = G.bank.K < (mode==="solo"?SOLO_START.K:ROOM_START.K) ? "var(--bad)" : "var(--good)";
-  if (mode === "solo"){ $("tagE").textContent = "the Texan"; $("tagK").textContent = `you · ${G.stats.w}-${G.stats.l}`; }
-  else { $("tagE").textContent = mySeat === "E" ? "you" : "friend"; $("tagK").textContent = mySeat === "K" ? "you" : "friend"; }
-  const who = picker();
-  $("guyE").classList.toggle("turn", who === "E" || (G.phase === "line" && G.turn === "E" && mode === "room"));
-  $("guyK").classList.toggle("turn", who === "K" || (G.phase === "line" && (mode === "solo" || G.turn === "K")));
 
-  renderStatus(); renderBoard(); renderAction(); renderLanes();
-  drawBoardOnMap(); fitMap(false);
+  renderBanner(); renderMenu();
+  for (const s of ["E","K"]) placePlane(s);
   if (G.phase === "racing") startPolling();
   if (G.phase === "line" && !G.odds) refreshLine();
   earlThink();
   celebrate();
 }
 
-function renderStatus(){
-  const n = (s)=> CAST[s].name;
+function renderBanner(){
   const who = picker();
   switch (G.phase){
-    case "loading": return;
+    case "loading": return setBanner("LOADING…");
     case "picking":
-      if (!G.board?.flights?.length) return;
-      if (who && isMine(who)) setStatus(G.picks[opp(who)] ? `Your pick. ${n(opp(who))} has ${G.picks[opp(who)].flight}. Which plane beats it?` : "Your pick. Which plane lands first?");
-      else if (who) setStatus(mode === "solo" ? "Earl's studying the board…" : `Waiting on ${n(who)} to pick…`);
-      return;
-    case "line": return setStatus(G.odds ? "Set the stakes and shake on it." : "Getting a fresh fix on both planes…");
-    case "racing": return setStatus(`Riding ${money(G.bet)}. First wheels on the ground at ${G.board.airport.iata} wins.`);
-    case "done":
-    case "over": {
-      const r = G.result; if (!r) return;
-      setStatus(r.winner ? `${G.picks[r.winner]?.flight} ${r.reason}. ${n(r.winner)} +${money(r.payout)}.` : `Push: ${r.reason}`);
+      if (!G.board?.flights?.length) return setBanner("");
+      return setBanner(who && isMine(who) ? "PICK A PLANE" : who ? `${shortName(who)} IS PICKING` : "");
+    case "line": return setBanner("PLACE YOUR BET");
+    default: return setBanner("");
+  }
+}
+
+let menuKey = "";
+function renderMenu(){
+  const el = $("menu");
+  const who = picker();
+  const key = JSON.stringify([G.phase, G.board?.updatedAt, G.picks.E?.hex, G.picks.K?.hex, G.odds, G.bet, G.result?.at, who, mySeat, G.bank]);
+  if (key === menuKey) return;
+  menuKey = key;
+
+  if (G.phase === "loading"){ el.innerHTML = `<h2>CHECKING THE ARRIVALS BOARD…</h2>`; return; }
+
+  if (G.phase === "picking"){
+    const flights = (G.board?.flights || []).slice(0, 5);
+    if (!flights.length){
+      el.innerHTML = `<h2>NO PLANES COMING IN AT ${esc(G.airport)} RIGHT NOW.</h2><button class="nes" id="busyBtn">TRY A BUSY AIRPORT</button>`;
+      $("busyBtn").onclick = ()=> newRound({ auto:true, airport: BUSY.find(x=> x !== G.airport) });
       return;
     }
-  }
-}
-
-function renderBoard(){
-  const b = G.board, el = $("board");
-  const apt = b?.airport;
-  $("boardTitle").textContent = apt ? `ARRIVALS · ${apt.iata}` : "ARRIVALS";
-  $("boardSub").textContent = apt ? `${apt.city} · inbound now, routes verified` : "";
-  if (G.phase === "loading"){ el.innerHTML = `<div class="empty">Flipping the board…</div>`; return; }
-  if (!b?.flights?.length){ el.innerHTML = `<div class="empty">No verified arrivals in range right now.<br>Try a busier lounge.</div>`; return; }
-  const who = picker();
-  const myPick = who && isMine(who);
-  const showRace = G.phase === "racing" || G.phase === "done" || G.phase === "over" || G.phase === "line";
-  const rows = b.flights.map((f,i)=>{
-    const owner = ["E","K"].find(s=> G.picks[s]?.hex === f.hex);
-    const cls = ["row"];
-    if (owner) cls.push("pick-"+owner);
-    else if (showRace) cls.push("dimmed");
-    const disabled = !myPick || !!owner;
-    const city = f.origin?.city || f.origin?.iata || "?";
-    return `<button class="${cls.join(" ")}" data-hex="${esc(f.hex)}" ${disabled?"disabled":""} style="animation-delay:${i*45}ms">
-      <span>${esc(f.flight)}</span>
-      <span class="city">${esc(city.toUpperCase())}<small>${esc(f.airline || f.callsign)}${f.origin?.iata ? " · "+esc(f.origin.iata) : ""}</small></span>
-      <span class="typ">${esc(f.type || "")}</span>
-      <span class="num">${f.distNm}nm</span>
-      <span class="num eta">${fmtClock(f.etaMin)}</span>
-      ${owner ? `<span class="badge ${owner}">${esc(CAST[owner].name.toUpperCase())}</span>` : ""}
-    </button>`;
-  }).join("");
-  const key = (b.updatedAt||0) + "|" + G.phase + "|" + (G.picks.E?.hex||"") + (G.picks.K?.hex||"") + "|" + who + "|" + mySeat;
-  if (el.dataset.key === key) return;
-  const fresh = el.dataset.board !== String(b.updatedAt);
-  el.dataset.key = key; el.dataset.board = String(b.updatedAt);
-  el.innerHTML = `<div class="row head"><span>FLIGHT</span><span>FROM</span><span class="typ">TYPE</span><span class="num">DIST</span><span class="num">EST</span></div>` + rows;
-  if (fresh) el.querySelectorAll(".row:not(.head)").forEach(r=> r.classList.add("flip"));
-  el.querySelectorAll("button.row").forEach(btn=> btn.addEventListener("click", ()=>{
-    const f = b.flights.find(x=> x.hex === btn.dataset.hex);
-    const s = picker(); if (f && s && isMine(s)) choose(s, f);
-  }));
-}
-
-function renderAction(){
-  const el = $("action");
-  const n = (s)=> CAST[s].name;
-  if (G.phase === "line"){
-    if (!G.odds){ el.innerHTML = `<span class="line">Radioing the tower for a fresh fix…</span>`; return; }
-    const o = G.odds, dog = opp(o.fav);
-    const controls = mode === "solo" || mySeat === G.turn;
-    const maxBet = maxBetFor(o);
-    const chips = CHIPS.filter(v=> v <= maxBet);
-    const allIn = maxBet > 0 && !CHIPS.includes(maxBet) ? maxBet : null;
-    el.innerHTML = `
-      <div class="line">
-        <b>${esc(G.picks[o.fav].flight)}</b> (${n(o.fav)}) is favored, est ${fmtClock(o.eta[o.fav])} vs ${fmtClock(o.eta[dog])}. Board says ${o.pFav}%.<br>
-        ${n(o.fav)} wins: collects 1×. ${n(dog)} wins: collects <b>${o.mult.toFixed(1)}×</b>.
-      </div>
-      ${controls ? `<div class="bet">
-        ${chips.map(v=>`<button class="chipbtn ${G.bet===v?"on":""}" data-v="${v}">${v}</button>`).join("")}
-        ${allIn ? `<button class="btn ${G.bet===allIn?"primary":""}" data-v="${allIn}">ALL IN ${money(allIn)}</button>` : ""}
-        <button class="btn primary" id="shakeBtn" ${G.bet>0 && G.bet<=maxBet ? "" : "disabled"}>Shake on ${money(G.bet)}</button>
-      </div>` : `<span class="line">${n(G.turn)} is setting the stakes…</span>`}`;
-    el.querySelectorAll("[data-v]").forEach(b=> b.addEventListener("click", ()=> commit({ bet:Number(b.dataset.v) })));
-    $("shakeBtn")?.addEventListener("click", shake);
-    return;
-  }
-  if (G.phase === "racing"){
-    const o = G.odds, dog = opp(o.fav);
-    el.innerHTML = `<span class="line">${money(G.bet)} on it. ${n(o.fav)} collects ${money(G.bet)} · ${n(dog)} collects <b>${money(Math.round(G.bet*o.mult))}</b></span>`;
-    return;
-  }
-  if (G.phase === "done" || G.phase === "over"){
-    const canNext = mode === "solo" || !!mySeat;
-    const over = G.phase === "over";
-    el.innerHTML = `<span class="line">${over ? "That's the match." : `Next round: ${n(G.turn)} picks first.`}</span>
-      ${canNext ? `<button class="btn primary" id="nextBtn">${over ? "New match" : "Next round"}</button>` : ""}`;
-    $("nextBtn")?.addEventListener("click", async ()=>{
-      if (over) await commit({ bank:{ ...(mode==="solo"?SOLO_START:ROOM_START) }, turn:"K" });
-      newRound();
+    const myTurn = who && isMine(who);
+    const other = who ? G.picks[opp(who)] : null;
+    const head = myTurn
+      ? (other ? `${possessive(opp(who))} PLANE IS ${esc(other.flight)}. PICK ONE TO BEAT IT.` : "WHICH PLANE LANDS FIRST?")
+      : `${seatName(who)} ${seatName(who) === "YOU" ? "ARE" : "IS"} PICKING…`;
+    el.innerHTML = `<h2>${head}</h2>` + flights.map(f=>{
+      const owner = ["E","K"].find(s=> G.picks[s]?.hex === f.hex);
+      const cls = owner ? (isMine(owner) ? "mine" : "theirs") : "";
+      const city = (f.origin?.city || f.origin?.iata || "?").toUpperCase();
+      return `<button class="opt ${cls}" data-hex="${esc(f.hex)}" ${!myTurn || owner ? "disabled" : ""}>
+        <span class="cur">▶</span>
+        <span>${esc(f.flight)} FROM ${esc(city)}<small>${owner ? possessive(owner) + " PLANE" : `${esc((f.airline || "").toUpperCase())} · ${miles(f.distNm)} MI OUT`}</small></span>
+        <span class="min">${mins(f.etaMin)}</span>
+      </button>`;
+    }).join("");
+    el.querySelectorAll(".opt").forEach(b=> b.onclick = ()=>{
+      const f = G.board.flights.find(x=> x.hex === b.dataset.hex);
+      const s = picker(); if (f && s && isMine(s)) choose(s, f);
     });
     return;
   }
-  if (G.phase === "picking" && !G.board?.flights?.length){
-    el.innerHTML = `<span class="line">Real flights only, so some lounges go quiet.</span><button class="btn primary" id="busyBtn">Find a busy lounge</button>`;
-    $("busyBtn").addEventListener("click", ()=> newRound({ auto:true, airport: BUSY.find(x=>x!==G.airport) }));
+
+  if (G.phase === "line"){
+    if (!G.odds){ el.innerHTML = `<h2>RADIOING THE TOWER…</h2>`; return; }
+    const m = me() || "K";
+    const controls = mode === "solo" || mySeat === G.turn;
+    const max = maxBetFor(G.odds);
+    const steps = [...new Set([...BETS.filter(v=> v < max), max])].filter(v=> v > 0);
+    const i = Math.max(0, steps.indexOf(G.bet));
+    el.innerHTML = `
+      <h2>${possessive(m)} PLANE: ${esc(G.picks[m].flight)}, ~${mins(G.odds.eta[m])}<br>${possessive(opp(m))} PLANE: ${esc(G.picks[opp(m)].flight)}, ~${mins(G.odds.eta[opp(m)])}</h2>
+      <div class="say-line">${mySeat || mode === "solo"
+        ? `IF ${seatName(m) === "YOU" ? "YOU WIN" : seatName(m) + " WINS"}: <em>+${money(winAmount(m))}</em><br>IF ${seatName(opp(m))} WINS: <em>-${money(winAmount(opp(m)))}</em>`
+        : `${seatName("E")} WINS ${money(winAmount("E"))} · ${seatName("K")} WINS ${money(winAmount("K"))}`}</div>
+      ${controls ? `<div class="row">
+        <div class="stake"><button class="nes" id="betDn" ${i === 0 ? "disabled" : ""}>-</button><b>${money(G.bet)}</b><button class="nes" id="betUp" ${i >= steps.length-1 ? "disabled" : ""}>+</button></div>
+        <button class="nes go" id="goBtn" ${G.bet > 0 && G.bet <= max ? "" : "disabled"}>GO!</button>
+      </div>` : `<div class="row say-line">${seatName(G.turn)} IS SETTING THE BET…</div>`}`;
+    if (controls){
+      $("betDn").onclick = ()=> commit({ bet: steps[Math.max(0, i-1)] });
+      $("betUp").onclick = ()=> commit({ bet: steps[Math.min(steps.length-1, i+1)] });
+      $("goBtn").onclick = shake;
+    }
     return;
   }
-  el.innerHTML = "";
-}
 
-function renderLanes(){
-  const el = $("lanes");
-  if (!["racing","done","over"].includes(G.phase) || !G.picks.E || !G.picks.K){ el.innerHTML = ""; return; }
-  if (!el.dataset.built || el.dataset.race !== String(G.race?.startedAt)){
-    el.innerHTML = ["E","K"].map(s=>{
-      const f = G.picks[s];
-      return `<div class="lane ${s}" id="lane${s}">
-        <div class="top"><span class="w">${esc(CAST[s].name)}</span><span>${esc(f.type || "")}</span></div>
-        <div class="fl">${esc(f.flight)}</div>
-        <div class="from">${esc(f.airline || "")} · from ${esc(f.origin?.city || "?")}</div>
-        <div class="stats">
-          <div class="stat"><span>ALT FT</span><b id="alt${s}">--</b></div>
-          <div class="stat"><span>DIST NM</span><b id="dist${s}">--</b></div>
-          <div class="stat"><span>EST</span><b id="eta${s}">--</b></div>
-        </div>
-        <div class="phase" id="ph${s}">ACQUIRING</div>
-        <div class="bar"><i id="bar${s}"></i></div>
-      </div>`;
-    }).join("");
-    el.dataset.built = "1"; el.dataset.race = String(G.race?.startedAt);
+  if (G.phase === "racing"){
+    el.innerHTML = `<h2>FIRST ONE ON THE GROUND AT ${esc(G.board.airport.iata)} WINS</h2>
+      <div class="live">${["K","E"].map(s=> `
+        <span class="n ${s === "K" ? "k" : ""}">${shortName(s)}</span>
+        <span>${esc(G.picks[s].flight)}<br><span class="st" id="st${s}">…</span></span>
+        <span id="eta${s}">…</span>`).join("")}
+      </div>
+      <div class="row say-line">${me() ? `WIN <em>+${money(winAmount(me()))}</em> · LOSE <em>-${money(winAmount(opp(me())))}</em>` : `${money(G.bet)} ON IT`}</div>`;
+    return;
   }
-  for (const s of ["E","K"]) $("lane"+s)?.classList.toggle("won", G.result?.winner === s);
-}
 
-/* 1 Hz: lanes + plane positions between real fixes */
-function raceTick(){
-  if (!M || !["racing","done","over"].includes(G.phase) || !G.board?.airport) return;
-  ensureRaceLayers();
-  const a = G.board.airport, apt = [a.lat, a.lon];
-  for (const s of ["E","K"]){
-    const p = live[s] || (G.picks[s] && { ...G.picks[s], at: Date.now(), agl: G.picks[s].alt });
-    if (!p) continue;
-    const landed = G.result?.winner === s || p.landed;
-    const pos = landed ? [p.lat, p.lon] : project(p);
-    const R = M.race[s];
-    R.plane.setLatLng(pos);
-    if (R.lastTrack !== Math.round(p.track)){ R.plane.setIcon(planeIcon(SEAT_COLOR[s], p.track)); R.lastTrack = Math.round(p.track); }
-    if (live[s]){
-      const pts = R.trail.getLatLngs();
-      const last = pts[pts.length-1];
-      if (!last || last.lat !== live[s].lat || last.lng !== live[s].lon) R.trail.addLatLng([live[s].lat, live[s].lon]);
+  if (G.phase === "done" || G.phase === "over"){
+    const r = G.result || {};
+    const w = r.winner;
+    let head = w ? `${esc(G.picks[w]?.flight || "")} LANDED FIRST!<br>${seatName(w)} ${seatName(w) === "YOU" ? "WIN" : "WINS"} ${money(r.payout)}` : "NO CONTEST. NOBODY WINS.";
+    let btn = "NEXT ROUND";
+    if (G.phase === "over"){
+      const broke = G.bank.E <= 0 ? "E" : "K";
+      head = mode === "solo" ? (broke === "E" ? "YOU CLEANED OUT EARL!" : "EARL CLEANED YOU OUT.") : `${seatName(broke)} IS BROKE. GAME OVER.`;
+      btn = "NEW GAME";
     }
-    R.aim.setLatLngs(landed ? [] : [pos, apt]);
-
-    const dist = landed ? 0 : nm(pos[0], pos[1], a.lat, a.lon);
-    const eta = landed ? 0 : estEta(dist, p.gs);
-    const alt = $("alt"+s); if (!alt) continue;
-    const ft = landed ? 0 : Math.max(0, Math.round(p.agl ?? p.alt));
-    alt.textContent = ft >= 1000 ? (Math.round(ft/100)*100).toLocaleString() : String(ft);
-    $("dist"+s).textContent = dist.toFixed(dist < 10 ? 1 : 0);
-    $("eta"+s).textContent = landed ? "DOWN" : fmtClock(eta);
-    $("ph"+s).textContent = landed ? "LANDED" : flightPhase(s);
-    const sd = G.race?.startDist?.[s] || G.picks[s].distNm || 1;
-    $("bar"+s).style.width = (landed ? 100 : clamp((1 - dist/sd)*100, 0, 99)) + "%";
+    const canNext = mode === "solo" || !!mySeat;
+    el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}</div>
+      ${canNext ? `<div class="row"><span></span><button class="nes go" id="nextBtn">${btn}</button></div>` : ""}`;
+    if (canNext) $("nextBtn").onclick = async ()=>{
+      if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K" });
+      newRound();
+    };
   }
-  if (G.phase === "racing" && !M.userMoved && Date.now() % 30000 < 1000) { M.lastFitKey=""; fitMap(false); }
+}
+
+/* 1 Hz: move the planes and update the race readout between real fixes */
+function raceTick(){
+  for (const s of ["E","K"]) placePlane(s);
+  if (G.phase !== "racing" || !G.board?.airport) return;
+  const a = G.board.airport;
+  for (const s of ["E","K"]){
+    const st = $("st"+s), eta = $("eta"+s); if (!st) continue;
+    const p = live[s];
+    if (!p){ st.textContent = "FINDING IT ON RADAR…"; continue; }
+    if (p.landed){ st.textContent = "ON THE GROUND"; eta.textContent = "DOWN"; continue; }
+    const pos = project(p);
+    const dist = nm(pos[0], pos[1], a.lat, a.lon);
+    const ft = Math.max(0, Math.round(p.agl ?? p.alt));
+    st.textContent = `${ft >= 1000 ? (Math.round(ft/100)*100).toLocaleString() : ft} FT · ${miles(dist)} MI · ${flightPhase(s)}`;
+    eta.textContent = "~" + mins(estEta(dist, p.gs));
+  }
 }
 
 /* =================== rooms (Firestore, loaded only when used) =================== */
@@ -832,12 +790,9 @@ async function joinRoom(id, hint, creating=false){
   mode = "room";
   room = { id, ref, fb, unsub:null, seats:{} };
   live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 };
-  if (M) clearRaceLayers();
+  hidePlanes();
   $("roomBar").classList.add("on");
-  $("modeChip").innerHTML = `room <b>${esc(id)}</b>`;
   $("friendBtn").style.display = "none";
-  $("taunts").innerHTML = mySeat ? TAUNTS.map(t=>`<button>${esc(t)}</button>`).join("") : "";
-  $("taunts").querySelectorAll("button").forEach(b=> b.addEventListener("click", ()=> commit({ say:{ seat:mySeat, text:b.textContent, ts:Date.now() } })));
 
   let lastSayTs = 0, first = true;
   room.unsub = fb.onSnapshot(ref, (snap)=>{
@@ -845,11 +800,11 @@ async function joinRoom(id, hint, creating=false){
     room.seats = d.seats || {};
     const prevStart = G.race?.startedAt;
     G = { ...freshState("room"), ...d };
-    if (G.race?.startedAt !== prevStart){ live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 }; if (M) clearRaceLayers(); }
+    if (G.race?.startedAt !== prevStart){ live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 }; hidePlanes(); }
     if (first){ lastResultAt = G.result?.at || 0; }  // don't replay an old celebration on join
     if (d.say && d.say.ts > lastSayTs){ if (!first) say(d.say.seat, d.say.text); lastSayTs = d.say.ts; }
     const both = room.seats.E && room.seats.K;
-    $("roomText").textContent = mySeat ? `You're ${CAST[mySeat].name}. ${both ? "Both seats filled." : "Waiting for your friend to join…"}` : "Both seats are taken, you're watching.";
+    $("roomText").textContent = mySeat ? `ROOM ${id}: YOU ARE ${CAST[mySeat].name.toUpperCase()}. ${both ? "YOUR FRIEND IS HERE." : "WAITING FOR YOUR FRIEND…"}` : `ROOM ${id}: BOTH SEATS TAKEN, YOU'RE WATCHING.`;
     render();
     // first visitor with an empty room deals the first board
     if (first && mySeat === G.turn && (!G.board || G.phase === "loading")) newRound({ auto:true, airport:G.airport });
@@ -896,7 +851,7 @@ function bootSolo(){
 
 (function init(){
   const sel = $("airportSel");
-  sel.innerHTML = AIRPORTS.map(([c,n])=> `<option value="${c}">${c} · ${n}</option>`).join("");
+  sel.innerHTML = AIRPORTS.map(([c,n])=> `<option value="${c}">${c}</option>`).join("");
   sel.addEventListener("change", ()=>{ store.set("dl.airport", sel.value); newRound({ airport: sel.value }); });
   $("friendBtn").addEventListener("click", createRoom);
   $("copyInvite").addEventListener("click", copyInvite);
@@ -908,8 +863,7 @@ function bootSolo(){
     say("E", "Fresh money. I like it.");
   });
 
-  initMap();
-  setInterval(spriteTick, 140);
+  setInterval(spriteTick, 70);
   setInterval(raceTick, 1000);
   setInterval(()=>{   // idle chatter so the lounge feels alive
     if (Date.now() - banterState.lastSay < 25000) return;
