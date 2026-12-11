@@ -171,8 +171,9 @@ const talkQ = [];
 let talking = null;      // { seat, text, start, until }
 let tickN = 0;
 const sprite = { E:{ frame:0 }, K:{ frame:0 } };
-function say(seat, text, ms){
+function say(seat, text, ms, chat=false){
   if (!text) return;
+  if (mode === "room" && !chat) return;   // two real players do their own talking
   talkQ.push({ seat, text: text.toUpperCase(), ms });
   if (talkQ.length > 3) talkQ.splice(0, talkQ.length - 3);   // never fall far behind the action
   banterState.lastSay = Date.now();
@@ -956,7 +957,7 @@ async function joinRoom(id, hint, creating=false){
     if (G.race?.startedAt !== prevStart){ live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 }; hidePlanes(); }
     if (first){ lastResultAt = G.result?.at || 0; }  // don't replay an old celebration on join
     if (d.say && d.say.ts > lastSayTs){
-      if (!first){ say(d.say.seat, d.say.text); if (d.say.chat) logChat(d.say.seat, d.say.text); }
+      if (!first && d.say.chat){ say(d.say.seat, d.say.text, null, true); logChat(d.say.seat, d.say.text); }
       lastSayTs = d.say.ts;
     }
     const both = room.seats.E && room.seats.K;
