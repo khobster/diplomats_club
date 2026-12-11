@@ -1,0 +1,19 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Friend rooms: anyone with the link can play, nobody can delete or steal a filled seat
+    match /rooms/{roomId} {
+      allow read: if true;
+      allow create: if request.resource.data.v == 2
+                    && request.resource.data.seats.E == ""
+                    && request.resource.data.seats.K == "";
+      allow update: if request.resource.data.v == 2
+                    && (resource.data.seats.E == "" || request.resource.data.seats.E == resource.data.seats.E)
+                    && (resource.data.seats.K == "" || request.resource.data.seats.K == resource.data.seats.K);
+      allow delete: if false;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

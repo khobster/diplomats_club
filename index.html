@@ -4,282 +4,302 @@
   <meta charset="utf-8" />
   <title>Diplomat's Lounge</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-
-  <!-- Inline favicon -->
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%230058ff'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Arial' font-size='16' fill='white'%3EDL%3C/text%3E%3C/svg%3E">
-
-  <!-- Fonts -->
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;700;800&display=swap" rel="stylesheet">
-
-  <!-- Leaflet -->
+  <meta name="description" content="Bet on which real flight lands first." />
+  <meta name="theme-color" content="#000000" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%233cbcfc'/%3E%3Crect x='2' y='7' width='11' height='3' fill='%23fcfcfc'/%3E%3Crect x='13' y='8' width='2' height='2' fill='%23fcfcfc'/%3E%3Crect x='2' y='4' width='2' height='3' fill='%23f83800'/%3E%3Crect x='6' y='10' width='4' height='2' fill='%23f83800'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous">
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
-
-  <!-- Firebase v9 SDK (modular) -->
-  <script type="module">
-    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js';
-    import { 
-      getFirestore, 
-      doc, setDoc, getDoc, updateDoc,
-      onSnapshot, runTransaction, collection
-    } from 'https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore.js';
-
-    const firebaseConfig = {
-      apiKey: "AIzaSyDeL3u1VfeXIE6-_XNvT9EHmcmorVb-Pvk",
-      authDomain: "diplomats-lounge.firebaseapp.com",
-      projectId: "diplomats-lounge",
-      storageBucket: "diplomats-lounge.firebasestorage.app",
-      messagingSenderId: "358973240719",
-      appId: "1:358973240719:web:fa24ea1f6234af10f987fa"
-    };
-
-    const app = initializeApp(firebaseConfig);
-    const db = getFirestore(app);
-
-    window.firebaseDb = db;
-    window.firebaseDoc = doc;
-    window.firebaseSetDoc = setDoc;
-    window.firebaseGetDoc = getDoc;
-    window.firebaseUpdateDoc = updateDoc;
-    window.firebaseOnSnapshot = onSnapshot;
-    window.firebaseRunTransaction = runTransaction;
-    window.firebaseCollection = collection;
-  </script>
-
   <style>
+    /* Strict NES palette, nothing outside it */
     :root{
-      --bg:#ffffff; --ink:#0f1720; --muted:#5b6472;
-      --blue:#055aff; --good:#079455; --bad:#e11d48;
-      --amber:#f59e0b;
-      --ring:#e8edf4; --shadow:rgba(16,24,40,.08);
-      --stage-max: 1100px;
-
-      /* compact + bigger maps */
-      --stage-width: 320px;     /* couch card smaller */
-      --map-height: 440px;      /* maps bigger on desktop */
+      --black:#000; --white:#fcfcfc; --gray:#bcbcbc; --dgray:#7c7c7c;
+      --sky:#3cbcfc; --navy:#0000bc; --gold:#f8b800; --red:#f83800; --cyan:#3cbcfc;
+      --earl:#f8b800; --kess:#f83800;
     }
     *{box-sizing:border-box}
-    html,body{height:100%}
-    body{
-      margin:0; background:var(--bg); color:var(--ink);
-      font-family:"Inter",system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
-      display:flex; flex-direction:column; align-items:center;
-    }
+    html,body{margin:0; background:var(--black); color:var(--white)}
+    body{font-family:"Press Start 2P", monospace; font-size:11px; line-height:1.7; -webkit-font-smoothing:none}
+    button,select{font:inherit; color:inherit}
+    .wrap{max-width:720px; margin:0 auto; padding:0 0 24px}
 
-    /* Header */
-    header{
-      width:100%; max-width:var(--stage-max);
-      padding:10px 16px 2px;
-      display:flex; gap:12px; align-items:center; justify-content:space-between;
-      flex-wrap: wrap;
-    }
-    .brand{font-weight:800; letter-spacing:.06em}
-    .pill{display:inline-flex; align-items:center; gap:8px; border:1px solid var(--ring); border-radius:999px; padding:8px 12px; box-shadow:0 3px 10px var(--shadow); background:#fff;}
-    .btn{border:1px solid var(--ring); border-radius:10px; padding:10px 14px; font-weight:800; cursor:pointer; background:#f6faff; font-size: 14px;}
-    .btn.primary{background:var(--blue); color:#fff; border-color:var(--blue)}
-    .btn:disabled{opacity:.55; cursor:not-allowed}
-    .btn:hover:not(:disabled) { opacity: 0.9; }
+    .top{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:12px}
+    .title{margin:0; font-size:13px; font-weight:400; color:var(--gold)}
+    .nes{cursor:pointer; background:var(--black); border:3px solid var(--white); padding:7px 10px; font-size:10px; color:var(--white)}
+    .nes:hover:not(:disabled), .nes:focus-visible{color:var(--gold); border-color:var(--gold); outline:none}
+    .nes:disabled{opacity:.35; cursor:not-allowed}
+    .nes.go{background:var(--red)}
+    .nes.go:hover:not(:disabled){color:var(--white); border-color:var(--gold)}
 
-    .status-dot{
-      width:10px; height:10px; border-radius:50%;
-      background: #22c55e; /* green by default */
-      box-shadow: 0 0 0 2px rgba(34,197,94,.18);
-    }
+    /* status strip */
+    .hud{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 12px; font-size:10px}
+    .hud .e{color:var(--earl)} .hud .k{color:var(--kess)}
+    .hud select{background:var(--black); border:0; color:var(--white); cursor:pointer; font-size:10px; padding:0}
+    .hud select:disabled{cursor:not-allowed; opacity:.7}
 
-    /* Stage (smaller) */
-    main{ width:100%; max-width:var(--stage-max); padding:6px 16px 16px; display:flex; flex-direction:column; align-items:center; gap:10px }
-    .stage{ width:min(100%, var(--stage-width)); position:relative; aspect-ratio: 16 / 11; border-radius:22px; overflow:hidden; background:#f0f0f0 }
-    .stage img{ width:100%; height:100%; object-fit:cover; display:block; filter:saturate(1.02) }
-    .stage-placeholder { 
-      width:100%; height:100%; display:flex; align-items:center; justify-content:center; 
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color:white; font-size: 20px; font-weight: 800;
-    }
+    /* the lounge */
+    .scene{position:relative; width:100%; aspect-ratio:4/3; overflow:hidden; background:var(--black)}
+    .scene svg.layer{position:absolute; inset:0; width:100%; height:100%; shape-rendering:crispEdges}
+    .guy{position:absolute; top:44.5%; width:20%; aspect-ratio:1; z-index:3}
+    #guyE{left:15%} #guyK{left:65%}
+    .guy .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
+    #guyK .face{transform:scaleX(-1)}
+    .plane{position:absolute; width:8%; aspect-ratio:2/1; transform:translate(-50%,-50%); z-index:1; transition:left 1s linear, top 1s linear}
+    .plane svg{width:100%; height:100%; shape-rendering:crispEdges; display:block}
+    .plane .tag{position:absolute; left:50%; top:-13px; transform:translateX(-50%); font-size:7px; white-space:nowrap; text-shadow:1px 0 #000,-1px 0 #000,0 1px #000,0 -1px #000}
+    .banner{position:absolute; left:50%; top:22%; transform:translateX(-50%); background:var(--black); border:3px solid var(--white); padding:9px 12px; font-size:12px; text-align:center; max-width:80%; z-index:5}
+    .banner:empty{display:none}
+    .banner.big{font-size:18px; color:var(--gold)}
+    .dialog{position:absolute; left:3%; right:3%; bottom:3%; background:var(--black); border:3px solid var(--white); box-shadow:0 0 0 3px var(--black); padding:8px 10px; min-height:21%; font-size:10px; line-height:1.9; z-index:6; display:none}
+    .dialog.show{display:block}
+    .dialog b{font-weight:400; display:block}
+    .dialog.E b{color:var(--earl)} .dialog.K b{color:var(--kess)}
 
-    .faces{ position:absolute; inset:0; pointer-events:none }
+    /* the one menu */
+    .menu{margin:12px 12px 0; border:3px solid var(--white); padding:14px}
+    .menu h2{margin:0 0 12px; font-size:11px; font-weight:400; color:var(--gold); line-height:1.8}
+    .opt{display:grid; grid-template-columns:16px 1fr auto; gap:8px; align-items:center; width:100%; text-align:left; cursor:pointer; background:none; border:0; padding:9px 2px; font-size:10px}
+    .opt .cur{color:var(--white); visibility:hidden}
+    .opt:hover:not(:disabled) .cur, .opt:focus-visible .cur{visibility:visible}
+    .opt:hover:not(:disabled), .opt:focus-visible{color:var(--gold); outline:none}
+    .opt:disabled{cursor:default; opacity:.4}
+    .opt.mine{opacity:1; color:var(--kess)} .opt.theirs{opacity:1; color:var(--earl)}
+    .opt.mine .cur, .opt.theirs .cur{visibility:visible}
+    .opt small{display:block; font-size:7px; color:var(--gray); margin-top:5px}
+    .opt .min{color:var(--cyan)}
+    .row{display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-top:14px}
+    .stake{display:flex; align-items:center; gap:8px}
+    .stake b{font-weight:400; min-width:80px; text-align:center; font-size:12px}
+    .say-line{font-size:10px; line-height:2; color:var(--gray)}
+    .say-line em{font-style:normal; color:var(--white)}
+    .live{display:grid; grid-template-columns:auto 1fr auto; gap:8px 10px; font-size:10px; align-items:baseline}
+    .live .n{color:var(--earl)} .live .n.k{color:var(--kess)}
+    .live .st{color:var(--gray); font-size:7px}
+    .room{margin:10px 12px 0; font-size:8px; color:var(--gray); display:none; gap:8px; align-items:center; flex-wrap:wrap}
+    .room.on{display:flex}
+    .toast{position:fixed; left:50%; bottom:16px; transform:translateX(-50%); background:var(--black); border:3px solid var(--white); padding:10px 12px; font-size:9px; z-index:99; max-width:92vw; text-align:center}
+    .foot{margin:16px 12px 0; font-size:7px; color:var(--dgray); line-height:2.2; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
+    .foot a{color:var(--gray)}
 
-    /* Bubbles */
-    .bubble{
-      position:absolute; padding:6px 10px; border-radius:10px; background:#111827; color:#fff;
-      font-size:12px; font-weight:700; opacity:0; transform:translate(-50%,-8px); transition:opacity .16s ease, transform .16s ease;
-      white-space:nowrap; pointer-events:none; z-index: 10;
-    }
-    .bubble.show{ opacity:1; transform:translate(-50%,-14px) }
-    #bubK{ left:24%; top:24% }
-    #bubC{ left:78%; top:24% }
+    /* ===== race view: arcade fight card around a green ATC radar scope ===== */
+    @font-face{font-family:"DSEG7"; src:url(https://cdn.jsdelivr.net/npm/dseg@0.46.0/fonts/DSEG7-Classic/DSEG7Classic-Bold.woff2) format("woff2"); font-display:swap}
+    :root{ --phos:#58d854; --phos2:#00a800; --led:#fca044; --ledoff:#3c1800 }
+    .stage{position:relative}
+    .radar{display:none; position:relative; width:100%; aspect-ratio:4/3; background:var(--black); flex-direction:column}
+    .stage.racing .scene{display:none}
+    .stage.racing .radar{display:flex}
+    .rstrip{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:7px 10px; font-size:9px; color:var(--led); border-bottom:3px solid var(--led)}
+    .rstrip .apt{color:var(--phos)}
+    .led{font-family:"DSEG7", monospace; font-weight:700; font-style:normal; color:var(--led); text-shadow:0 0 6px rgba(252,160,68,.55); letter-spacing:1px}
+    .rbody{flex:1; display:grid; grid-template-columns:21% 1fr 21%; min-height:0}
+    .rpanel{display:flex; flex-direction:column; gap:5px; padding:8px 6px; border:3px solid; text-align:center; font-size:8px; min-width:0; position:relative}
+    .rpanel.E{border-color:var(--earl)} .rpanel.K{border-color:var(--kess)}
+    .rtag{height:12px; font-size:7px; color:var(--black)}
+    .rtag span{padding:1px 4px}
+    .rpanel.E .rtag span{background:var(--earl)} .rpanel.K .rtag span{background:var(--kess)}
+    .rtag span{visibility:hidden}
+    .rpanel.leading .rtag span{visibility:visible; animation:blink 1s steps(2) infinite}
+    @keyframes blink{50%{opacity:0}}
+    .rport{position:relative; width:100%; aspect-ratio:1; background:var(--navy); border:2px solid var(--white)}
+    .rport .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
+    .rpanel.K .rport .face{transform:scaleX(-1)}
+    .rname{font-size:9px} .rpanel.E .rname{color:var(--earl)} .rpanel.K .rname{color:var(--kess)}
+    .rfl{font-size:8px; color:var(--white)}
+    .rled{display:flex; flex-direction:column; align-items:center; border:2px solid #503000; padding:3px 2px}
+    .rled small{font-size:6px; color:var(--gray)}
+    .rled b{font-size:13px}
+    .rph{font-size:7px; color:var(--phos); margin-top:auto}
+    .scope{position:relative; overflow:hidden; background:#0a1a10; min-height:0}
+    #scopeMap{position:absolute; inset:0; background:#0a1a10}
+    .scope .leaflet-container{font:inherit; font-size:8px}
+    .scope .leaflet-control-attribution{display:none}
+    .pmark .pl{position:absolute; width:34px; height:34px; left:0; top:0}
+    .pmark .pl svg, .omark .pl svg{width:100%; height:100%; display:block}
+    .omark .pl{position:absolute; width:15px; height:15px; opacity:.7; filter:drop-shadow(1px 1px 1px rgba(0,0,0,.6))}
+    .ptag{position:absolute; left:20px; top:-34px; white-space:nowrap; font-size:7px; line-height:1.6; color:var(--black); padding:3px 5px; border:2px solid var(--black)}
+    .ptag b{font-weight:normal}
+    .ptag.E{background:var(--earl)} .ptag.K{background:var(--kess); color:var(--white)}
+    .ptag.blink{animation:blink .6s steps(2) infinite}
+    .aptmark span{position:absolute; transform:translate(-50%,-50%); font-size:9px; color:var(--white); background:rgba(0,0,0,.7); padding:3px 5px; border:2px solid var(--white); white-space:nowrap}
+    .edge{position:absolute; z-index:500; transform:translate(-50%,-50%); font-size:7px; padding:3px 5px; color:var(--black); white-space:nowrap; pointer-events:none}
+    .edge i{display:inline-block; font-style:normal; margin-right:5px; font-size:9px}
+    #edgeE{background:var(--earl)} #edgeK{background:var(--kess); color:var(--white)}
+    .credit{position:absolute; right:4px; bottom:2px; font-size:6px; color:rgba(255,255,255,.6); z-index:500}
+    .stage.racing .dialog{left:23%; right:23%; min-height:0}
+    .stage.racing .banner{top:30%}
 
-    /* Controls */
-    .controls{
-      display:flex; gap:8px; flex-wrap:wrap; justify-content:center;
-      border:1px solid var(--ring); border-radius:999px; padding:6px 8px;
-      box-shadow:0 8px 24px var(--shadow); background:#fff;
-    }
-    .ctl{display:flex; align-items:center; gap:8px}
-    .ctl input[type="number"]{
-      width:86px; padding:8px 10px; border-radius:999px; border:1px solid var(--ring); text-align:center; font-weight:800
-    }
+    .chat{flex-basis:100%; display:flex; flex-direction:column; gap:6px}
+    .chat[hidden]{display:none}
+    .chat input{font:inherit; font-size:9px; background:var(--black); color:var(--white); border:3px solid var(--white); padding:7px 8px; text-transform:uppercase; outline:none}
+    .chat input:focus{border-color:var(--gold)}
+    .chat .nm{display:flex; align-items:center; gap:8px; color:var(--white)}
+    .chat .nm input{width:12ch}
+    #chatForm{display:flex; gap:8px}
+    #chatForm input{flex:1; min-width:0}
+    .chatlog{font-size:8px; line-height:1.9; color:var(--white)}
+    .chatlog:empty{display:none}
+    .chatlog .cE b{color:var(--earl)} .chatlog .cK b{color:var(--kess)}
 
-    /* Join seat controls */
-    #joinControls{ display:none; gap:8px; }
-    #joinControls .btn { background:#fff; }
-
-    .bankRow{ 
-      display:flex; gap:12px; justify-content:center; align-items:center; 
-      font-weight:800; flex-wrap: wrap; font-size: 18px; 
-    }
-    .you{ color:var(--good) } 
-    .opp{ color:var(--bad) }
-    .zero { color: var(--muted) }
-
-    /* Cards + maps */
-    .arena{ width:100%; display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top: 6px; }
-    .card{ border:1px solid var(--ring); background:#fff; border-radius:16px; padding:12px; box-shadow:0 8px 24px var(--shadow); cursor: pointer; transition: all 0.2s; position: relative;}
-    .card:hover { transform: translateY(-2px); box-shadow:0 12px 32px var(--shadow); }
-    .card.picked-k { border: 3px solid var(--good); }
-    .card.picked-c { border: 3px solid var(--bad); }
-    .picker-badge { position: absolute; top: -10px; right: 16px; padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 800; color: white; }
-    .picker-badge.k { background: var(--good); }
-    .picker-badge.c { background: var(--bad); }
-    .line{ font-weight:800; letter-spacing:.04em; font-size: 16px; }
-    .eta{ color:var(--muted); font-weight:700; font-size:14px; margin-top: 4px; }
-    .progress{ margin-top:8px; height:10px; background:#f3f6fb; border:1px solid var(--ring); border-radius:999px; overflow:hidden }
-    .bar{ height:100%; width:0%; background:linear-gradient(90deg,#19a0ff,#a8eaff); transition: width 0.1s ease; }
-    .map{ margin-top:10px; height:var(--map-height); border-radius:12px; overflow:hidden; border:1px solid var(--ring) }
-    .log{ text-align:center; font-weight:800; border:1px solid var(--ring); background:#fff; border-radius:14px; padding:12px; box-shadow:0 8px 24px var(--shadow); font-size: 16px; }
-
-    /* Error banner */
-    .error-banner {
-      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-      background: #fee2e2; color: #7f1d1d; padding: 12px 20px; border-radius: 12px;
-      box-shadow: 0 8px 30px rgba(0,0,0,.12); z-index: 9999; font-size: 14px; max-width: 90%; text-align: center;
-    }
-
-    /* Plane icon styles */
-    .leaflet-marker-icon.plane { background: transparent; border: none; }
-    .plane-rot svg{ width:28px; height:28px; filter: drop-shadow(0 1px 2px rgba(0,0,0,.35)); }
-
-    @media (max-width:980px){
-      :root{ --map-height: 360px; }
-    }
-    @media (max-width:860px){
-      .arena{ grid-template-columns:1fr }
-      header { justify-content: center; }
-      :root{ --map-height: 240px; --stage-width: 300px; }
-    }
-
-    /* Face animation */
-    .eye{ transition: transform .12s ease }
-    .blink{ transform: scaleY(0.05) }
-    .mouth{ transform-origin:50% 50%; transition: all .15s ease }
-    .talk{ transform: scaleY(1.8) scaleX(0.8) }
-    .smile{ transform: scaleY(1.5) scaleX(1.2) }
-    .frown{ transform: scaleY(0.6) scaleX(1.1) }
-
-    /* ===== Kapow FX ===== */
-    .kapow {
-      position: fixed; inset: 0;
-      display: grid; place-items: center;
-      pointer-events: none; z-index: 4000;
-      animation: kapowFade 1.35s ease-in forwards;
-    }
-    .kapow svg { width: 100vw; height: 100vh; }
-    .kapow .burst { animation: kapowPop 220ms cubic-bezier(.17,.67,.35,1.35) both; }
-    .kapow .word { font-weight: 900; letter-spacing: .06em; fill: #fff; }
-    .kapow .sub  { font-weight: 800; fill: #073b4c; opacity: .9; }
-
-    @keyframes kapowPop {
-      0%   { transform: scale(.65) rotate(-8deg); filter: saturate(1.1); }
-      100% { transform: scale(1)   rotate(0deg); }
-    }
-    @keyframes kapowFade {
-      0% { opacity: 0; }
-      10% { opacity: 1; }
-      75% { opacity: 1; }
-      100% { opacity: 0; }
+    @media (max-width:520px){
+      .stage.racing .radar{aspect-ratio:auto}
+      .rbody{grid-template-columns:1fr 1fr; grid-template-rows:300px auto}
+      .scope{grid-column:1 / 3; grid-row:1}
+      .rpanel.E{grid-row:2; grid-column:1} .rpanel.K{grid-row:2; grid-column:2}
+      .rport{width:64px; align-self:center}
+      .rled b{font-size:12px}
+      .stage.racing .dialog{left:3%; right:3%; bottom:auto; top:236px}
+      .title{font-size:10px}
+      .hud{font-size:8px; padding:6px 10px}
+      .hud select{font-size:8px}
+      .dialog{font-size:8px; padding:6px 8px}
+      .banner{font-size:9px; padding:6px 8px}
+      .banner.big{font-size:13px}
+      .plane .tag{font-size:6px; top:-10px}
     }
   </style>
 </head>
-<body class="compact">
-  <header>
-    <div class="brand">Diplomat's Lounge</div>
-
-    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-      <div class="pill" id="seatPill" title="Your seat">Seat: <strong id="seatName">Solo</strong></div>
-      <div class="pill" id="livePill" title="Connection status">
-        <span class="status-dot" id="liveDot"></span><span id="liveText" style="font-weight:800;">Live</span>
-      </div>
-      <div id="joinControls" class="pill">
-        <span style="font-weight:800; color:var(--muted)">Join as:</span>
-        <button id="joinCajunBtn"   class="btn">Cajun</button>
-        <button id="joinKesslerBtn" class="btn">Kessler</button>
-      </div>
-      <button id="newRoom" class="btn">New room</button>
-      <button id="copyLink" class="btn">Copy invite</button>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <h1 class="title">DIPLOMAT'S LOUNGE</h1>
+      <button class="nes" id="friendBtn">2 PLAYERS</button>
     </div>
-  </header>
 
-  <main>
-    <!-- Stage -->
+    <div class="hud">
+      <span><span class="e" id="hudNameE">EARL</span> <span id="bankE">$0</span></span>
+      <select id="airportSel" aria-label="Airport"></select>
+      <span><span class="k" id="hudNameK">YOU</span> <span id="bankK">$0</span></span>
+    </div>
+
     <div class="stage" id="stage">
-      <div class="stage-placeholder"><span>Diplomat's Lounge</span></div>
-
-      <!-- Bubbles -->
-      <div class="bubble" id="bubK"></div>
-      <div class="bubble" id="bubC"></div>
-
-      <!-- Faces -->
-      <svg class="faces" viewBox="0 0 1152 768" preserveAspectRatio="xMidYMid slice" style="display:none;">
-        <!-- Left person (seat K) -->
-        <g id="K" transform="translate(408, 258)">
-          <ellipse id="K_eyeL" class="eye" cx="-30" cy="0" rx="11" ry="11" fill="#1b2230"/>
-          <ellipse id="K_eyeR" class="eye" cx="30"  cy="0" rx="11" ry="11" fill="#1b2230"/>
-          <rect id="K_mouth" class="mouth" x="-22" y="38" width="44" height="14" rx="7" fill="#1b2230"/>
+    <div class="scene" id="scene">
+      <!-- outside: sky, skyline, runway -->
+      <svg class="layer" viewBox="0 0 256 192" preserveAspectRatio="none" aria-hidden="true">
+        <rect width="256" height="192" fill="#3cbcfc"/>
+        <g fill="#fcfcfc">
+          <rect x="150" y="22" width="34" height="5"/><rect x="156" y="17" width="20" height="5"/><rect x="144" y="27" width="46" height="4"/>
+          <rect x="48" y="36" width="26" height="4"/><rect x="54" y="32" width="14" height="4"/><rect x="44" y="40" width="34" height="3"/>
         </g>
-        <!-- Right person (seat C) -->
-        <g id="C" transform="translate(777, 270)">
-          <ellipse id="C_eyeL" class="eye" cx="-28" cy="0" rx="11" ry="11" fill="#1b2230"/>
-          <ellipse id="C_eyeR" class="eye" cx="28"  cy="0" rx="11" ry="11" fill="#1b2230"/>
-          <rect id="C_mouth" class="mouth" x="-22" y="38" width="44" height="14" rx="7" fill="#1b2230"/>
+        <!-- distant skyline -->
+        <g fill="#0000bc">
+          <rect x="16" y="96" width="10" height="16"/><rect x="26" y="88" width="8" height="24"/><rect x="34" y="100" width="12" height="12"/>
+          <rect x="46" y="84" width="6" height="28"/><rect x="52" y="94" width="10" height="18"/><rect x="62" y="102" width="14" height="10"/>
+          <rect x="76" y="90" width="8" height="22"/><rect x="84" y="98" width="12" height="14"/><rect x="96" y="104" width="20" height="8"/>
         </g>
+        <rect x="48" y="80" width="2" height="4" fill="#0000bc"/>
+        <!-- airfield -->
+        <rect x="0" y="108" width="256" height="12" fill="#00a800"/>
+        <rect x="120" y="108" width="136" height="6" fill="#7c7c7c"/>
+        <g fill="#fcfcfc"><rect x="128" y="110" width="8" height="2"/><rect x="144" y="110" width="8" height="2"/><rect x="160" y="110" width="8" height="2"/><rect x="176" y="110" width="8" height="2"/><rect x="192" y="110" width="8" height="2"/><rect x="208" y="110" width="8" height="2"/></g>
+        <!-- tower -->
+        <rect x="226" y="80" width="6" height="28" fill="#bcbcbc"/>
+        <rect x="221" y="72" width="16" height="8" fill="#bcbcbc"/><rect x="223" y="74" width="12" height="4" fill="#0000bc"/>
+        <rect x="219" y="70" width="20" height="2" fill="#7c7c7c"/>
+        <text id="aptLabel" x="229" y="66" font-family="'Press Start 2P'" font-size="5" fill="#fcfcfc" text-anchor="middle">JFK</text>
       </svg>
+
+      <div class="plane" id="planeE" style="display:none"></div>
+      <div class="plane" id="planeK" style="display:none"></div>
+
+      <!-- inside: window frame, wall, carpet, chairs, table -->
+      <svg class="layer" viewBox="0 0 256 192" preserveAspectRatio="none" aria-hidden="true" style="z-index:2">
+        <path fill="#503000" fill-rule="evenodd" d="M0 0H256V192H0Z M12 8H244V116H12Z"/>
+        <g fill="#ac7c00">
+          <rect x="10" y="6" width="236" height="2"/><rect x="10" y="116" width="236" height="4"/>
+          <rect x="10" y="6" width="2" height="112"/><rect x="244" y="6" width="2" height="112"/>
+        </g>
+        <rect x="88" y="8" width="4" height="108" fill="#503000"/><rect x="164" y="8" width="4" height="108" fill="#503000"/>
+        <rect x="89" y="8" width="1" height="108" fill="#ac7c00"/><rect x="165" y="8" width="1" height="108" fill="#ac7c00"/>
+        <!-- wood paneling under the window -->
+        <rect x="0" y="120" width="256" height="20" fill="#881400"/>
+        <g fill="#503000"><rect x="0" y="120" width="256" height="1"/><rect x="42" y="120" width="1" height="20"/><rect x="85" y="120" width="1" height="20"/><rect x="128" y="120" width="1" height="20"/><rect x="171" y="120" width="1" height="20"/><rect x="214" y="120" width="1" height="20"/></g>
+        <!-- carpet -->
+        <rect x="0" y="140" width="256" height="52" fill="#0000bc"/>
+        <g fill="#f8b800"><rect x="12" y="148" width="2" height="2"/><rect x="40" y="160" width="2" height="2"/><rect x="68" y="148" width="2" height="2"/><rect x="96" y="160" width="2" height="2"/><rect x="124" y="148" width="2" height="2"/><rect x="152" y="160" width="2" height="2"/><rect x="180" y="148" width="2" height="2"/><rect x="208" y="160" width="2" height="2"/><rect x="236" y="148" width="2" height="2"/><rect x="26" y="174" width="2" height="2"/><rect x="82" y="174" width="2" height="2"/><rect x="138" y="174" width="2" height="2"/><rect x="194" y="174" width="2" height="2"/><rect x="250" y="174" width="2" height="2"/></g>
+        <!-- chair backs -->
+        <rect x="34" y="104" width="60" height="44" fill="#881400"/><rect x="36" y="106" width="56" height="4" fill="#e45c10"/>
+        <rect x="162" y="104" width="60" height="44" fill="#881400"/><rect x="164" y="106" width="56" height="4" fill="#e45c10"/>
+        <!-- table + drinks -->
+        <rect x="112" y="142" width="32" height="4" fill="#ac7c00"/><rect x="126" y="146" width="4" height="18" fill="#503000"/><rect x="118" y="164" width="20" height="2" fill="#503000"/>
+        <rect x="116" y="134" width="6" height="2" fill="#fcfcfc"/><rect x="118" y="136" width="2" height="6" fill="#fcfcfc"/><rect x="117" y="135" width="4" height="1" fill="#b8f818"/>
+        <rect x="134" y="136" width="5" height="6" fill="#fcfcfc"/><rect x="139" y="137" width="2" height="3" fill="#fcfcfc"/><rect x="135" y="137" width="3" height="2" fill="#503000"/>
+      </svg>
+
+      <div class="guy" id="guyE"><div class="face" data-seat="E"></div></div>
+      <div class="guy" id="guyK"><div class="face" data-seat="K"></div></div>
+
+      <!-- chair arms in front of the guys -->
+      <svg class="layer" viewBox="0 0 256 192" preserveAspectRatio="none" aria-hidden="true" style="z-index:4">
+        <rect x="28" y="136" width="72" height="14" fill="#881400"/><rect x="28" y="136" width="72" height="3" fill="#e45c10"/>
+        <rect x="24" y="128" width="10" height="30" fill="#881400"/><rect x="94" y="128" width="10" height="30" fill="#881400"/>
+        <rect x="24" y="128" width="10" height="3" fill="#e45c10"/><rect x="94" y="128" width="10" height="3" fill="#e45c10"/>
+        <rect x="156" y="136" width="72" height="14" fill="#881400"/><rect x="156" y="136" width="72" height="3" fill="#e45c10"/>
+        <rect x="152" y="128" width="10" height="30" fill="#881400"/><rect x="222" y="128" width="10" height="30" fill="#881400"/>
+        <rect x="152" y="128" width="10" height="3" fill="#e45c10"/><rect x="222" y="128" width="10" height="3" fill="#e45c10"/>
+        <g fill="#503000"><rect x="30" y="150" width="4" height="6"/><rect x="94" y="150" width="4" height="6"/><rect x="158" y="150" width="4" height="6"/><rect x="222" y="150" width="4" height="6"/></g>
+      </svg>
+
     </div>
 
-    <!-- Controls (lean: auto-picked airport shown, not editable) -->
-    <div class="controls">
-      <div class="ctl">
-        <div class="pill" id="autoAirport">Airport: <strong>—</strong></div>
+    <div class="radar" id="radar">
+      <div class="rstrip">
+        <span>RACE <i class="led" id="rNum">01</i></span>
+        <span class="apt" id="rApt">JFK ARRIVALS</span>
+        <span>TIME <i class="led" id="rClock">0:00.00</i></span>
       </div>
-      <div class="ctl"><span>Bet</span><input id="betIn" type="number" value="50" step="25" min="25" /></div>
-      <div class="ctl"><button id="deal" class="btn primary">Deal flights</button></div>
-      <div class="ctl"><button id="reset" class="btn">Reset bank</button></div>
-    </div>
-
-    <div class="bankRow">
-      <span><span id="nameK">Kessler</span>: <span id="bankK" class="zero">$0</span></span>
-      <span>·</span>
-      <span><span id="nameC">Cajun</span>: <span id="bankC" class="zero">$0</span></span>
-      <span style="display:block; width:100%; font-size:14px; color:var(--muted); margin-top:6px;">
-        First to +$5,000 (while opponent is -$5,000) wins!
-      </span>
-    </div>
-
-    <!-- Arena -->
-    <div class="arena">
-      <div class="card" id="A">
-        <div class="line" id="lineA">A — waiting…</div>
-        <div class="eta" id="etaA"></div>
-        <div class="progress"><div class="bar" id="barA"></div></div>
-        <div class="map" id="mapA"></div>
+      <div class="rbody">
+        <div class="rpanel E" id="rpE">
+          <div class="rtag"><span>LEADING</span></div>
+          <div class="rport"><div class="face" data-seat="E"></div></div>
+          <div class="rname" id="rnE">EARL</div>
+          <div class="rfl" id="rflE"></div>
+          <div class="rled"><small>ALT FT</small><i class="led" id="raltE">0</i></div>
+          <div class="rled"><small>MILES</small><i class="led" id="rdistE">0</i></div>
+          <div class="rled"><small>ETA</small><i class="led" id="retaE">0:00</i></div>
+          <div class="rph" id="rphE"></div>
+        </div>
+        <div class="scope" id="scope">
+          <div id="scopeMap"></div>
+          <div class="edge" id="edgeE" hidden></div>
+          <div class="edge" id="edgeK" hidden></div>
+          <span class="credit">IMAGERY ESRI, MAXAR</span>
+        </div>
+        <div class="rpanel K" id="rpK">
+          <div class="rtag"><span>LEADING</span></div>
+          <div class="rport"><div class="face" data-seat="K"></div></div>
+          <div class="rname" id="rnK">KESSLER</div>
+          <div class="rfl" id="rflK"></div>
+          <div class="rled"><small>ALT FT</small><i class="led" id="raltK">0</i></div>
+          <div class="rled"><small>MILES</small><i class="led" id="rdistK">0</i></div>
+          <div class="rled"><small>ETA</small><i class="led" id="retaK">0:00</i></div>
+          <div class="rph" id="rphK"></div>
+        </div>
       </div>
-      <div class="card" id="B">
-        <div class="line" id="lineB">B — waiting…</div>
-        <div class="eta" id="etaB"></div>
-        <div class="progress"><div class="bar" id="barB"></div></div>
-        <div class="map" id="mapB"></div>
-      </div>
-      <div class="log" id="log">Welcome to the Diplomat's Lounge. Deal flights to start.</div>
     </div>
-  </main>
 
+    <div class="banner" id="banner"></div>
+    <div class="dialog" id="dialog"><b id="dlgName"></b><span id="dlgText"></span></div>
+    </div>
+
+    <div class="room" id="roomBar">
+      <span id="roomText"></span>
+      <button class="nes" id="copyInvite">COPY INVITE</button>
+      <button class="nes" id="leaveRoom">1 PLAYER</button>
+      <div class="chat" id="roomChat" hidden>
+        <label class="nm">YOUR NAME <input id="myName" maxlength="10" autocomplete="off" spellcheck="false"></label>
+        <div class="chatlog" id="chatLog"></div>
+        <form id="chatForm"><input id="chatIn" maxlength="90" placeholder="TALK TO YOUR FRIEND" autocomplete="off"><button class="nes">SAY</button></form>
+      </div>
+    </div>
+
+    <div class="menu" id="menu"><h2>LOADING…</h2></div>
+
+    <div class="foot">
+      <span>REAL FLIGHTS FROM ADSB.LOL + ADSBDB. FAKE MONEY.</span>
+      <a href="#" id="resetBank">RESET MONEY</a>
+    </div>
+  </div>
   <script src="./game.js" type="module"></script>
 </body>
 </html>
