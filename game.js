@@ -1113,9 +1113,10 @@ function bootSolo(){
     if (G.phase === "racing" && !stale && G.board?.airport){
       render(); say("K", "Earl! Did I miss anything? Is my plane down?"); return;
     }
-    if (G.phase === "over"){ render(); return; }
+    if (G.phase === "over") G.bank = { ...SOLO_START };
   }
-  if (!["picking","line","done"].includes(G.phase) || !G.board?.airport) G = { ...G, phase:"airport", picks:{ E:null, K:null }, odds:null, race:null, result:null };
+  // Only a race in the air is worth resuming. Anything else starts fresh at the airport picker.
+  G = { ...G, phase:"airport", picks:{ E:null, K:null }, odds:null, race:null, result:null };
   saveSolo();
   render();
   say("E", line("E","hello")); setTimeout(()=> say("K", line("K","hello")), 1800);
