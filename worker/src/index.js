@@ -48,6 +48,37 @@ const AIRPORTS = {
   AUS:{lat:30.1975, lon:-97.6664, elev:542,  city:"Austin"},
   TPA:{lat:27.9755, lon:-82.5332, elev:26,   city:"Tampa"},
   CHS:{lat:32.8986, lon:-80.0405, elev:46,   city:"Charleston"},
+  // more of the US and Canada, plus Europe for when America is asleep
+  PDX:{lat:45.5887, lon:-122.5980, elev:31, city:"Portland"},
+  STL:{lat:38.7487, lon:-90.3700, elev:618, city:"St. Louis"},
+  MCI:{lat:39.3017, lon:-94.7139, elev:1026, city:"Kansas City"},
+  RDU:{lat:35.8787, lon:-78.7873, elev:435, city:"Raleigh-Durham"},
+  MSY:{lat:29.9934, lon:-90.2647, elev:4, city:"New Orleans"},
+  SJC:{lat:37.3625, lon:-121.9292, elev:62, city:"San Jose"},
+  OAK:{lat:37.7201, lon:-122.2212, elev:9, city:"Oakland"},
+  SMF:{lat:38.6954, lon:-121.5910, elev:27, city:"Sacramento"},
+  SAT:{lat:29.5337, lon:-98.4698, elev:809, city:"San Antonio"},
+  IND:{lat:39.7173, lon:-86.2944, elev:797, city:"Indianapolis"},
+  CMH:{lat:39.9980, lon:-82.8919, elev:815, city:"Columbus"},
+  CLE:{lat:41.4117, lon:-81.8498, elev:791, city:"Cleveland"},
+  PIT:{lat:40.4915, lon:-80.2329, elev:1203, city:"Pittsburgh"},
+  CVG:{lat:39.0488, lon:-84.6678, elev:896, city:"Cincinnati"},
+  SNA:{lat:33.6751, lon:-117.8693, elev:56, city:"Orange County"},
+  DAL:{lat:32.8448, lon:-96.8477, elev:487, city:"Dallas Love"},
+  HOU:{lat:29.6453, lon:-95.2768, elev:46, city:"Houston Hobby"},
+  JAX:{lat:30.4925, lon:-81.6878, elev:30, city:"Jacksonville"},
+  RSW:{lat:26.5347, lon:-81.7528, elev:30, city:"Fort Myers"},
+  BDL:{lat:41.9386, lon:-72.6880, elev:173, city:"Hartford"},
+  HNL:{lat:21.3184, lon:-157.9257, elev:13, city:"Honolulu"},
+  YYZ:{lat:43.6759, lon:-79.6294, elev:569, city:"Toronto"},
+  YUL:{lat:45.4678, lon:-73.7423, elev:118, city:"Montreal"},
+  YVR:{lat:49.1939, lon:-123.1840, elev:14, city:"Vancouver"},
+  LHR:{lat:51.4707, lon:-0.4599, elev:83, city:"London Heathrow"},
+  CDG:{lat:49.0090, lon:2.5541, elev:392, city:"Paris CDG"},
+  AMS:{lat:52.3086, lon:4.7639, elev:-11, city:"Amsterdam"},
+  FRA:{lat:50.0267, lon:8.5584, elev:364, city:"Frankfurt"},
+  MAD:{lat:40.4934, lon:-3.5722, elev:1998, city:"Madrid"},
+  DUB:{lat:53.4287, lon:-6.2621, elev:242, city:"Dublin"},
 };
 
 /* ---------- geo ---------- */
@@ -274,15 +305,15 @@ async function track(iata, hexes, scope=false){
   return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out, traffic }, 200, TRACK_TTL_S);
 }
 
-/* Which lounges have the best races right now? A cheap scan: same physical arrival filter as the
-   board, no route lookups. Scores tight finishes: two arrivals landing within ~90 seconds of each other. */
-const HOT = new Map();   // iata -> { at, row }, per isolate
+/* Which lounges have the best races right now? A cron scans a fifth of the airports every
+   minute (gentle on the free feed, which throttles bursts) and keeps the results in KV,
+   so the picker loads instantly. Same physical arrival filter as the board, no route lookups.
+   "Competitive" means neck and neck: two arrivals in the race window landing within a minute. */
+const RACE_MIN = 8, RACE_MAX = 22;
 async function hotOne(iata){
   const ap = AIRPORTS[iata];
-  const hit = HOT.get(iata);
-  if (hit && Date.now() - hit.at < 90 * 1000) return hit.row;
   const lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/80`, 9000);
-  if (!Array.isArray(lol?.ac)) return { iata, city: ap.city, n:0, close:0, neck:0, tight:null, score:0, down: lol?._status ?? "bad_shape" };
+  if (!Array.isArray(lol?.ac)) return { iata, down: lol?._status ?? "bad_shape" };
   const etas = [];
   for (const a of lol.ac){
     const cs = (a.flight || "").trim();
@@ -297,41 +328,48 @@ async function hotOne(iata){
     if (agl > 12000 && (a.baro_rate ?? 0) > -300) continue;
     if (angleDiff(bearing(a.lat, a.lon, ap.lat, ap.lon), a.track ?? 0) > 75) continue;
     const eta = estEtaMin(dist, gs);
-    if (eta >= 5 && eta <= 25) etas.push(eta);
+    if (eta >= RACE_MIN && eta <= RACE_MAX) etas.push(eta);
   }
   etas.sort((x,y)=> x - y);
-  let close = 0, neck = 0, tight = null;
-  for (let i = 0; i < etas.length; i++) for (let j = i + 1; j < etas.length && etas[j] - etas[i] <= 3; j++){
-    const d = etas[j] - etas[i];
-    neck++; if (d <= 1.5) close++;
-    if (tight == null || d < tight) tight = d;
+  // count separate races, not overlapping pairs: walk the arrivals and pair off neighbors within a minute
+  let races = 0, close = 0, tight = null;
+  for (let i = 0; i + 1 < etas.length; i++){
+    const d = etas[i+1] - etas[i];
+    if (d <= 2) close++;
+    if (d <= 1){ races++; if (tight == null || d < tight) tight = d; i++; }
   }
   const n = etas.length;
-  const row = { iata, city: ap.city, n, close, neck, tight: tight == null ? null : Math.round(tight * 60),
-    // a game only needs a handful of tight pairs, so past that point a monster hub isn't "more fun"
-    score: n < 3 ? 0 : Math.min(close, 6) * 3 + Math.min(neck, 10) + Math.min(n, 12) * 0.5 };
-  HOT.set(iata, { at: Date.now(), row });
-  return row;
+  return { iata, n, races, close, tight: tight == null ? null : Math.round(tight * 60),
+    score: n < 2 ? 0 : Math.min(races, 6) * 4 + Math.min(close, 8) + Math.min(n, 12) * 0.25, at: Date.now() };
 }
-// The feed throttles bursts, so scan 4 at a time, then give anything refused one more try
-async function hot(codes){
-  // airports that share a sky with a bigger neighbor (LGA/EWR, MDW, IAD/BWI, FLL) add nothing to "where's the action"
-  const SHARED = new Set(["LGA","EWR","MDW","IAD","BWI","FLL"]);
-  const ids = (codes[0] === "ALL" ? Object.keys(AIRPORTS).filter(c=> !SHARED.has(c)) : codes.filter(c=> AIRPORTS[c])).slice(0, 32);
-  if (!ids.length) return json({ error:"no_airports" }, 400);
-  const out = {}, queue = ids.slice();
-  await Promise.all(Array.from({ length:3 }, async ()=>{ while (queue.length){ const c = queue.shift(); out[c] = await hotOne(c); } }));
-  let budget = 48 - ids.length;   // stay under the free plan's 50 subrequests
+const HOT_KEY = "hot:v2";
+async function scanSlice(env, slice){
+  const codes = Object.keys(AIRPORTS).sort().filter((_, i)=> i % 5 === slice);
+  const out = {}, queue = codes.slice();
+  await Promise.all(Array.from({ length:2 }, async ()=>{ while (queue.length){ const c = queue.shift(); out[c] = await hotOne(c); } }));
+  let budget = 48 - codes.length;     // the free plan allows 50 subrequests per run
   for (const wait of [1500, 3000]){
-    const retry = ids.filter(c=> out[c].down).slice(0, budget);
+    const retry = codes.filter(c=> out[c].down).slice(0, budget);
     if (!retry.length) break;
     await new Promise(r=> setTimeout(r, wait));
     for (const c of retry){ out[c] = await hotOne(c); budget--; }
   }
-  return json({ updatedAt: Date.now(), airports: ids.map(c=> out[c]) }, 200, 60);
+  const prev = (await env.HOT.get(HOT_KEY, "json")) || {};
+  for (const [c, row] of Object.entries(out)) if (!row.down) prev[c] = row;
+  await env.HOT.put(HOT_KEY, JSON.stringify(prev));
+  return out;
+}
+async function hot(env){
+  const all = (await env.HOT.get(HOT_KEY, "json")) || {};
+  const fresh = Object.values(all).filter(r=> Date.now() - r.at < 15 * 60000)
+    .map(r=> ({ ...r, city: AIRPORTS[r.iata]?.city || r.iata }));
+  return json({ updatedAt: Date.now(), airports: fresh }, 200, 60);
 }
 
 export default {
+  async scheduled(event, env, ctx){
+    await scanSlice(env, Math.floor(event.scheduledTime / 60000) % 5);
+  },
   async fetch(req, env, ctx){
     if (req.method === "OPTIONS") return new Response(null, { status:204, headers:CORS });
     const url = new URL(req.url);
@@ -344,7 +382,8 @@ export default {
         return await track(iata, hexes, url.searchParams.get("scope") === "1");
       }
       if (url.pathname === "/airports") return json(AIRPORTS, 200, 3600);
-      if (url.pathname === "/hot") return await hot((url.searchParams.get("airports") || "").toUpperCase().split(","));
+      if (url.pathname === "/hot") return await hot(env);
+      if (url.pathname === "/hot/scan") return json(await scanSlice(env, Number(url.searchParams.get("slice")) % 5 || 0), 200, 0);
       return json({ ok:true, endpoints:["/board?airport=JFK","/track?airport=JFK&hex=abc123","/airports"] });
     }catch(e){
       return json({ error:"internal", message: String(e?.message || e) }, 500);

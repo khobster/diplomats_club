@@ -2,3 +2,12 @@ name = "diplomats-lounge-api"
 main = "src/index.js"
 compatibility_date = "2024-09-23"
 workers_dev = true
+
+# scan results for the airport picker (free KV)
+[[kv_namespaces]]
+binding = "HOT"
+id = "764672b7c4ac4fdb83aeb7f9f67bb945"
+
+# every minute, scan a fifth of the airports (the whole list every 5 minutes)
+[triggers]
+crons = ["* * * * *"]

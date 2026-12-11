@@ -15,10 +15,17 @@ const AIRPORTS = [
   ["DTW","Detroit"],["PHL","Philadelphia"],["SLC","Salt Lake City"],["BWI","Baltimore"],
   ["DCA","Washington National"],["IAD","Washington Dulles"],["SAN","San Diego"],["MDW","Chicago Midway"],
   ["BNA","Nashville"],["AUS","Austin"],["TPA","Tampa"],["FLL","Fort Lauderdale"],["CHS","Charleston"],
+  ["PDX","Portland"],["STL","St. Louis"],["MCI","Kansas City"],["RDU","Raleigh-Durham"],["MSY","New Orleans"],
+  ["SJC","San Jose"],["OAK","Oakland"],["SMF","Sacramento"],["SAT","San Antonio"],["IND","Indianapolis"],
+  ["CMH","Columbus"],["CLE","Cleveland"],["PIT","Pittsburgh"],["CVG","Cincinnati"],["SNA","Orange County"],
+  ["DAL","Dallas Love"],["HOU","Houston Hobby"],["JAX","Jacksonville"],["RSW","Fort Myers"],["BDL","Hartford"],
+  ["HNL","Honolulu"],["YYZ","Toronto"],["YUL","Montreal"],["YVR","Vancouver"],
+  ["LHR","London Heathrow"],["CDG","Paris CDG"],["AMS","Amsterdam"],["FRA","Frankfurt"],["MAD","Madrid"],["DUB","Dublin"],
 ];
 const BUSY = ["JFK","ATL","ORD","DFW","LAX","DEN","CLT","LAS","EWR","MCO","SEA","SFO","MIA"];
 // Airports that share a sky: only suggest one of each
-const METRO = { JFK:"NYC", LGA:"NYC", EWR:"NYC", DCA:"WAS", IAD:"WAS", BWI:"WAS", ORD:"CHI", MDW:"CHI", MIA:"SFL", FLL:"SFL" };
+const METRO = { JFK:"NYC", LGA:"NYC", EWR:"NYC", DCA:"WAS", IAD:"WAS", BWI:"WAS", ORD:"CHI", MDW:"CHI", MIA:"SFL", FLL:"SFL",
+  SFO:"BAY", OAK:"BAY", SJC:"BAY", DFW:"DAL", DAL:"DAL", IAH:"HOU", HOU:"HOU", LAX:"LA", SNA:"LA" };
 const SUGGEST = 4;
 
 const SOLO_START = { E: 2500, K: 1000 };   // Earl has deep pockets
@@ -333,16 +340,16 @@ let hot = { list:null, at:0, busy:false, all:false };
 async function loadHot(){
   if (hot.busy || (hot.list && Date.now() - hot.at < 120000)) return;
   const saved = store.get("dl.hot");   // reuse a recent scan: the free feed doesn't like being asked twice
-  if (!hot.list && saved?.list?.length && Date.now() - saved.at < 10 * 60000){ hot.list = saved.list; hot.at = saved.at; render(); return; }
+  if (!hot.list && saved?.list?.length && Date.now() - saved.at < 3 * 60000){ hot.list = saved.list; hot.at = saved.at; render(); return; }
   hot.busy = true;
-  const res = await getJSON(`${API}/hot?airports=ALL`, 30000).catch(()=> null);
+  const res = await getJSON(`${API}/hot`, 15000).catch(()=> null);
   const rows = (res?.airports || []).filter(r=> !r.down);
   if (rows.length){
     rows.forEach(r=> r.jitter = Math.random());
-    rows.sort((a,b)=> b.score - a.score || a.jitter - b.jitter);
+    rows.sort((a,b)=> (b.races > 0) - (a.races > 0) || b.score - a.score || a.jitter - b.jitter);
     const seen = new Set(), pick = [];
     for (const r of rows){
-      if (r.score <= 0 || pick.length >= SUGGEST) continue;
+      if (r.n < 2 || pick.length >= SUGGEST) continue;
       const m = METRO[r.iata] || r.iata; if (seen.has(m)) continue;
       seen.add(m); pick.push(r);
     }
@@ -353,7 +360,7 @@ async function loadHot(){
       seen.add(m); pick.push({ iata:c, city:(AIRPORTS.find(a=> a[0] === c) || [c, c])[1], n:null, score:0 });
     }
     hot.list = pick;
-    if (rows.length >= 15) store.set("dl.hot", { list: pick, at: Date.now() });
+    if (rows.length >= 15) store.set("dl.hot", { list: pick, at: Date.now() });   // the worker refreshes every 3 min
   } else hot.list = [];
   hot.at = Date.now(); hot.busy = false;
   render();
@@ -837,12 +844,14 @@ function renderMenu(){
     if (!hot.list?.length || hot.all){
       el.innerHTML = `<h2>PICK AN AIRPORT</h2>${grid}` + (hot.list?.length ? `<div class="row"><span></span><button class="nes" id="aptBack">BEST RACES</button></div>` : "");
     } else {
-      const heat = (r)=> r.score >= 25 ? ["HOT","hot"] : r.score >= 12 ? ["WARM","warm"] : ["SLOW","slow"];
+      const heat = (r)=> r.races >= 3 ? ["HOT","hot"] : r.races >= 1 ? ["WARM","warm"] : ["SLOW","slow"];
+      const sub = (r)=> r.n == null ? "BIG HUB, ALWAYS BUSY"
+        : r.races ? `${r.races} NECK-AND-NECK RACE${r.races > 1 ? "S" : ""} · ${r.n} PLANES DUE` : `${r.n} PLANES DUE, NO CLOSE RACES YET`;
       el.innerHTML = `<h2>WHERE ARE THE BEST RACES RIGHT NOW?</h2>` + hot.list.map(r=>{
         const [h, cls] = heat(r);
         return `<button class="opt" data-apt="${r.iata}">
           <span class="cur">▶</span>
-          <span>${esc(r.city.toUpperCase())}<small>${r.iata} · ${r.n == null ? "BIG HUB, ALWAYS BUSY" : `${r.n} PLANES DUE IN THE NEXT 25 MIN`}</small></span>
+          <span>${esc(r.city.toUpperCase())}<small>${r.iata} · ${sub(r)}</small></span>
           <span class="heat ${cls}">${r.n == null ? "" : h}</span>
         </button>`;
       }).join("") + `<button class="opt" id="aptMore"><span class="cur">▶</span><span>OTHER AIRPORTS</span><span></span></button>`;
@@ -955,11 +964,11 @@ function raceTick(){
     $("ralt"+s).textContent = String(ft >= 1000 ? Math.round(ft/100)*100 : ft);
     const mi = dist * 1.15078;
     $("rdist"+s).textContent = mi < 10 ? mi.toFixed(1) : String(Math.round(mi));
-    $("reta"+s).textContent = fmtClock(eta);
     const ph = landed ? "LANDED" : flightPhase(s);
     $("rph"+s).textContent = SHORT_PHASE[ph] || ph;
   }
-  const lead = G.result ? G.result.winner : (live.E && live.K ? (etas.E <= etas.K ? "E" : "K") : null);
+  // no ETAs and no LEADING tag mid-race: you eyeball the map and sweat it out. Only the winner gets a tag.
+  const lead = G.result ? G.result.winner : null;
   for (const s of ["E","K"]){
     $("rp"+s).classList.toggle("leading", lead === s);
     $("rp"+s).querySelector(".rtag span").textContent = G.result ? "WINNER" : "LEADING";
@@ -1138,10 +1147,15 @@ function bootSolo(){
   $("myName").addEventListener("change", saveName);
   $("myName").addEventListener("keydown", (e)=>{ if (e.key === "Enter"){ e.preventDefault(); $("myName").blur(); } });
   fitDesktop(); addEventListener("resize", fitDesktop);
+  // NEW GAME: works any time, even mid-race. Fresh money, fresh stats, back to the airport picker.
   $("resetBank").addEventListener("click", (e)=>{
     e.preventDefault();
-    if (G.phase === "racing") return toast("Not mid-race. Let the planes land.");
-    commit({ bank:{ ...(mode==="solo"?SOLO_START:ROOM_START) }, ...(mode==="solo" ? { stats:{w:0,l:0,best:0} } : {}) });
+    if (mode === "room" && !mySeat) return;
+    stopPolling(); clearTimeout(earlTimer);
+    live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 };
+    hidePlanes();
+    commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", phase:"airport",
+      picks:{ E:null, K:null }, odds:null, race:null, result:null, ...(mode === "solo" ? { stats:{ w:0, l:0, best:0 } } : {}) });
     say("E", "Fresh money. I like it.");
   });
 
