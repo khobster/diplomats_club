@@ -9,6 +9,8 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%233cbcfc'/%3E%3Crect x='2' y='7' width='11' height='3' fill='%23fcfcfc'/%3E%3Crect x='13' y='8' width='2' height='2' fill='%23fcfcfc'/%3E%3Crect x='2' y='4' width='2' height='3' fill='%23f83800'/%3E%3Crect x='6' y='10' width='4' height='2' fill='%23f83800'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
   <style>
     /* Strict NES palette, nothing outside it */
     :root{
@@ -80,7 +82,54 @@
     .foot{margin:16px 12px 0; font-size:7px; color:var(--dgray); line-height:2.2; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
     .foot a{color:var(--gray)}
 
+    /* ===== race view: arcade fight card around a green ATC radar scope ===== */
+    @font-face{font-family:"DSEG7"; src:url(https://cdn.jsdelivr.net/npm/dseg@0.46.0/fonts/DSEG7-Classic/DSEG7Classic-Bold.woff2) format("woff2"); font-display:swap}
+    :root{ --phos:#58d854; --phos2:#00a800; --led:#fca044; --ledoff:#3c1800 }
+    .stage{position:relative}
+    .radar{display:none; position:relative; width:100%; aspect-ratio:4/3; background:var(--black); flex-direction:column}
+    .stage.racing .scene{display:none}
+    .stage.racing .radar{display:flex}
+    .rstrip{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:7px 10px; font-size:9px; color:var(--led); border-bottom:3px solid var(--led)}
+    .rstrip .apt{color:var(--phos)}
+    .led{font-family:"DSEG7", monospace; font-weight:700; font-style:normal; color:var(--led); text-shadow:0 0 6px rgba(252,160,68,.55); letter-spacing:1px}
+    .rbody{flex:1; display:grid; grid-template-columns:21% 1fr 21%; min-height:0}
+    .rpanel{display:flex; flex-direction:column; gap:5px; padding:8px 6px; border:3px solid; text-align:center; font-size:8px; min-width:0; position:relative}
+    .rpanel.E{border-color:var(--earl)} .rpanel.K{border-color:var(--kess)}
+    .rtag{height:12px; font-size:7px; color:var(--black)}
+    .rtag span{padding:1px 4px}
+    .rpanel.E .rtag span{background:var(--earl)} .rpanel.K .rtag span{background:var(--kess)}
+    .rtag span{visibility:hidden}
+    .rpanel.leading .rtag span{visibility:visible; animation:blink 1s steps(2) infinite}
+    @keyframes blink{50%{opacity:0}}
+    .rport{position:relative; width:100%; aspect-ratio:1; background:var(--navy); border:2px solid var(--white)}
+    .rport .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
+    .rpanel.K .rport .face{transform:scaleX(-1)}
+    .rname{font-size:9px} .rpanel.E .rname{color:var(--earl)} .rpanel.K .rname{color:var(--kess)}
+    .rfl{font-size:8px; color:var(--white)}
+    .rled{display:flex; flex-direction:column; align-items:center; border:2px solid #503000; padding:3px 2px}
+    .rled small{font-size:6px; color:var(--gray)}
+    .rled b{font-size:13px}
+    .rph{font-size:7px; color:var(--phos); margin-top:auto}
+    .scope{position:relative; overflow:hidden; background:var(--black); min-height:0}
+    .scope-map{position:absolute; top:0; left:0; transform-origin:0 0}
+    .scope-map .leaflet-container{background:#000}
+    .scope-map .leaflet-tile{image-rendering:pixelated}
+    .scope-map .leaflet-tile-pane{filter:grayscale(1) contrast(2.2) brightness(1.4) sepia(1) hue-rotate(65deg) saturate(6); opacity:.42}
+    .scope-map .leaflet-control-attribution{display:none}
+    #scopeCanvas{position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated}
+    .scanlines{position:absolute; inset:0; pointer-events:none; background:repeating-linear-gradient(0deg, rgba(0,0,0,.28) 0 1px, transparent 1px 3px); box-shadow:inset 0 0 50px rgba(0,0,0,.95)}
+    .credit{position:absolute; right:4px; bottom:2px; font-size:6px; color:#005800; z-index:2}
+    .stage.racing .dialog{left:23%; right:23%; min-height:0}
+    .stage.racing .banner{top:30%}
+
     @media (max-width:520px){
+      .stage.racing .radar{aspect-ratio:auto}
+      .rbody{grid-template-columns:1fr 1fr; grid-template-rows:300px auto}
+      .scope{grid-column:1 / 3; grid-row:1}
+      .rpanel.E{grid-row:2; grid-column:1} .rpanel.K{grid-row:2; grid-column:2}
+      .rport{width:64px; align-self:center}
+      .rled b{font-size:12px}
+      .stage.racing .dialog{left:3%; right:3%; bottom:auto; top:236px}
       .title{font-size:10px}
       .hud{font-size:8px; padding:6px 10px}
       .hud select{font-size:8px}
@@ -104,6 +153,7 @@
       <span><span class="k" id="hudNameK">YOU</span> <span id="bankK">$0</span></span>
     </div>
 
+    <div class="stage" id="stage">
     <div class="scene" id="scene">
       <!-- outside: sky, skyline, runway -->
       <svg class="layer" viewBox="0 0 256 192" preserveAspectRatio="none" aria-hidden="true">
@@ -157,8 +207,8 @@
         <rect x="134" y="136" width="5" height="6" fill="#fcfcfc"/><rect x="139" y="137" width="2" height="3" fill="#fcfcfc"/><rect x="135" y="137" width="3" height="2" fill="#503000"/>
       </svg>
 
-      <div class="guy" id="guyE"><div class="face"></div></div>
-      <div class="guy" id="guyK"><div class="face"></div></div>
+      <div class="guy" id="guyE"><div class="face" data-seat="E"></div></div>
+      <div class="guy" id="guyK"><div class="face" data-seat="K"></div></div>
 
       <!-- chair arms in front of the guys -->
       <svg class="layer" viewBox="0 0 256 192" preserveAspectRatio="none" aria-hidden="true" style="z-index:4">
@@ -171,8 +221,46 @@
         <g fill="#503000"><rect x="30" y="150" width="4" height="6"/><rect x="94" y="150" width="4" height="6"/><rect x="158" y="150" width="4" height="6"/><rect x="222" y="150" width="4" height="6"/></g>
       </svg>
 
-      <div class="banner" id="banner"></div>
-      <div class="dialog" id="dialog"><b id="dlgName"></b><span id="dlgText"></span></div>
+    </div>
+
+    <div class="radar" id="radar">
+      <div class="rstrip">
+        <span>RACE <i class="led" id="rNum">01</i></span>
+        <span class="apt" id="rApt">JFK APPROACH</span>
+        <span>TIME <i class="led" id="rClock">0:00.00</i></span>
+      </div>
+      <div class="rbody">
+        <div class="rpanel E" id="rpE">
+          <div class="rtag"><span>LEADING</span></div>
+          <div class="rport"><div class="face" data-seat="E"></div></div>
+          <div class="rname" id="rnE">EARL</div>
+          <div class="rfl" id="rflE"></div>
+          <div class="rled"><small>ALT FT</small><i class="led" id="raltE">0</i></div>
+          <div class="rled"><small>MILES</small><i class="led" id="rdistE">0</i></div>
+          <div class="rled"><small>ETA</small><i class="led" id="retaE">0:00</i></div>
+          <div class="rph" id="rphE"></div>
+        </div>
+        <div class="scope" id="scope">
+          <div class="scope-map" id="scopeMapWrap"><div id="scopeMap"></div></div>
+          <canvas id="scopeCanvas"></canvas>
+          <div class="scanlines"></div>
+          <span class="credit">MAP ESRI</span>
+        </div>
+        <div class="rpanel K" id="rpK">
+          <div class="rtag"><span>LEADING</span></div>
+          <div class="rport"><div class="face" data-seat="K"></div></div>
+          <div class="rname" id="rnK">KESSLER</div>
+          <div class="rfl" id="rflK"></div>
+          <div class="rled"><small>ALT FT</small><i class="led" id="raltK">0</i></div>
+          <div class="rled"><small>MILES</small><i class="led" id="rdistK">0</i></div>
+          <div class="rled"><small>ETA</small><i class="led" id="retaK">0:00</i></div>
+          <div class="rph" id="rphK"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="banner" id="banner"></div>
+    <div class="dialog" id="dialog"><b id="dlgName"></b><span id="dlgText"></span></div>
     </div>
 
     <div class="room" id="roomBar">

@@ -197,12 +197,14 @@ function spriteTick(){
     box.className = "dialog";
   }
   for (const s of ["E","K"]){
-    const face = $(s === "E" ? "guyE" : "guyK").querySelector(".face");
+    const faces = document.querySelectorAll(`.face[data-seat="${s}"]`);
     const mouth = talking?.seat === s && now < talking.start + talking.text.length*28 + 200;
     const sheet = mouth ? CAST[s].talk : CAST[s].idle;
-    if (face.dataset.sheet !== sheet){ face.style.backgroundImage = `url(${sheet})`; face.dataset.sheet = sheet; }
     if (tickN % 2 === 0) sprite[s].frame = mouth ? (sprite[s].frame + 1) % 4 : (Math.random() < 0.04 ? 1 + Math.floor(Math.random()*3) : 0);
-    face.style.backgroundPosition = `${sprite[s].frame * 100/3}% 0`;
+    faces.forEach(face=>{
+      if (face.dataset.sheet !== sheet){ face.style.backgroundImage = `url(${sheet})`; face.dataset.sheet = sheet; }
+      face.style.backgroundPosition = `${sprite[s].frame * 100/3}% 0`;
+    });
   }
 }
 
@@ -353,9 +355,10 @@ function makeOdds(etaE, etaK){
   const mult = clamp(Math.round(((pFav)/(1-pFav))*10)/10, 1, 8);
   return { fav, mult, pFav: Math.round(pFav*100), eta:{ E:etaE, K:etaK } };
 }
-async function trackNow(){
+async function trackNow(scope=false){
   const hexes = ["E","K"].map(s=> G.picks[s]?.hex).filter(Boolean);
-  const d = await getJSON(`${API}/track?airport=${G.board.airport.iata}&hex=${hexes.join(",")}`, 20000);
+  const d = await getJSON(`${API}/track?airport=${G.board.airport.iata}&hex=${hexes.join(",")}${scope ? "&scope=1" : ""}`, 20000);
+  if (Array.isArray(d.traffic)) traffic = { list: d.traffic, at: Date.now() };
   const out = {};
   for (const s of ["E","K"]){
     const p = d.planes.find(x=> x.hex === G.picks[s]?.hex);
@@ -400,7 +403,7 @@ async function shake(){
   if (G.phase !== "line" || !G.odds) return;
   const startDist = { E: G.picks.E.distNm, K: G.picks.K.distNm };
   say("E", line("E","line")); setTimeout(()=> say("K", line("K","line")), 900);
-  await commit({ phase:"racing", race:{ startedAt: Date.now(), startDist }, result:null });
+  await commit({ phase:"racing", race:{ startedAt: Date.now(), startDist }, result:null, round:(G.round || 0) + 1 });
 }
 
 function startPolling(){
@@ -415,7 +418,7 @@ function startPolling(){
 function stopPolling(){ if (pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
 
 async function pollRace(){
-  const t = await trackNow();
+  const t = await trackNow(true);
   const now = Date.now();
   const status = {};
   for (const s of ["E","K"]){
@@ -435,6 +438,7 @@ async function pollRace(){
     }
   }
   banter(now);
+  fitScope();
 
   const landed = ["E","K"].filter(s=> status[s]?.landed);
   const lost = ["E","K"].filter(s=> status[s]?.lost);
@@ -571,6 +575,151 @@ function earlThink(){
   }
 }
 
+/* =================== race view: green ATC radar scope =================== */
+// Drawn at half resolution and scaled up, so every scope pixel is a chunky 2x2 block.
+const PIX = 2;
+const SWEEP_MS = 4000;
+let traffic = { list:[], at:0 };
+const SC = { map:null, ctx:null, w:0, h:0, raf:0, last:0, angle:0, rangeNm:0, painted:{}, trails:{ E:[], K:[] }, raceAt:0 };
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/";
+
+function initScope(){
+  if (SC.map) return;
+  SC.map = L.map("scopeMap", { zoomControl:false, attributionControl:false, dragging:false, scrollWheelZoom:false,
+    doubleClickZoom:false, boxZoom:false, keyboard:false, touchZoom:false, zoomSnap:0.25, fadeAnimation:false });
+  L.tileLayer(ESRI + "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", { maxZoom:16 }).addTo(SC.map);
+  SC.ctx = $("scopeCanvas").getContext("2d");
+  new ResizeObserver(()=> { if (SC.raf) sizeScope(); }).observe($("scope"));
+}
+function sizeScope(){
+  const el = $("scope"), W = el.clientWidth, H = el.clientHeight;
+  if (!W || !H) return;
+  SC.w = Math.ceil(W / PIX); SC.h = Math.ceil(H / PIX);
+  $("scopeMapWrap").style.transform = `scale(${PIX})`;
+  $("scopeMap").style.width = SC.w + "px"; $("scopeMap").style.height = SC.h + "px";
+  const c = $("scopeCanvas"); c.width = SC.w; c.height = SC.h;
+  SC.map.invalidateSize();
+  SC.rangeNm = 0; fitScope();
+}
+/* Range steps like a real scope, and it only zooms in: the push-in is part of the drama */
+function fitScope(){
+  const a = G.board?.airport; if (!a || !SC.map || !SC.w) return;
+  const far = Math.max(6, ...["E","K"].map(s=>{
+    const p = live[s] || G.picks[s];
+    return p && !p.landed && G.result?.winner !== s ? nm(p.lat, p.lon, a.lat, a.lon) : 0;
+  }));
+  const range = [10, 20, 40, 60, 100, 150, 250].find(r=> r >= far * 1.12) || 250;
+  if (range === SC.rangeNm) return;
+  SC.rangeNm = range;
+  const dLat = range/60, dLon = range/(60*Math.cos(toRad(a.lat)));
+  SC.map.fitBounds([[a.lat-dLat, a.lon-dLon], [a.lat+dLat, a.lon+dLon]], { animate:false, padding:[2,2] });
+}
+function startScope(){
+  initScope();
+  if (SC.raceAt !== G.race?.startedAt){ SC.raceAt = G.race?.startedAt; SC.painted = {}; SC.trails = { E:[], K:[] }; SC.rangeNm = 0; }
+  if (!SC.raf){ SC.raf = requestAnimationFrame(scopeLoop); sizeScope(); }
+  const a = G.board.airport;
+  $("rApt").textContent = `${a.iata} APPROACH`;
+  $("rNum").textContent = String(G.round || 1).padStart(2, "0");
+  for (const s of ["E","K"]){ $("rn"+s).textContent = shortName(s) === "YOU" ? `YOU` : (s === "E" ? "EARL" : "KESSLER"); $("rfl"+s).textContent = G.picks[s].flight; }
+}
+function stopScope(){
+  if (SC.raf){ cancelAnimationFrame(SC.raf); SC.raf = 0; }
+}
+function scopeLoop(t){
+  SC.raf = requestAnimationFrame(scopeLoop);
+  if (t - SC.last < 33) return;
+  SC.last = t;
+  // race clock, Punch-Out style
+  const end = G.result?.at || Date.now(), ms = Math.max(0, end - (G.race?.startedAt || end));
+  $("rClock").textContent = `${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,"0")}.${String(Math.floor(ms/10)%100).padStart(2,"0")}`;
+  drawScope();
+}
+function drawScope(){
+  const ctx = SC.ctx, a = G.board?.airport; if (!ctx || !a || !SC.w) return;
+  const now = Date.now(), W = SC.w, H = SC.h;
+  ctx.clearRect(0, 0, W, H);
+  const c = SC.map.latLngToContainerPoint([a.lat, a.lon]);
+  const pxNm = c.y - SC.map.latLngToContainerPoint([a.lat + 1/60, a.lon]).y;
+  ctx.font = "6px 'Press Start 2P'";
+  ctx.textBaseline = "alphabetic";
+
+  // range rings
+  const step = SC.rangeNm <= 20 ? 5 : SC.rangeNm <= 60 ? 10 : SC.rangeNm <= 150 ? 25 : 50;
+  ctx.strokeStyle = "#00a800"; ctx.fillStyle = "#00a800"; ctx.lineWidth = 1;
+  for (let r = step; r * pxNm < Math.hypot(W, H); r += step){
+    ctx.globalAlpha = .5; ctx.beginPath(); ctx.arc(c.x, c.y, r*pxNm, 0, Math.PI*2); ctx.stroke();
+    ctx.globalAlpha = .8; ctx.fillText(String(r), Math.round(c.x + 2), Math.round(c.y - r*pxNm - 2));
+  }
+
+  // the sweep, with a phosphor afterglow behind it
+  const ang = (now % SWEEP_MS) / SWEEP_MS * Math.PI * 2;      // 0 = north, clockwise
+  const R = Math.hypot(W, H);
+  for (let i = 0; i < 20; i++){
+    ctx.globalAlpha = 0.2 * (1 - i/20); ctx.fillStyle = "#58d854";
+    ctx.beginPath(); ctx.moveTo(c.x, c.y);
+    ctx.arc(c.x, c.y, R, ang - (i+1)*0.035 - Math.PI/2, ang - i*0.035 - Math.PI/2); ctx.closePath(); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.strokeStyle = "#58d854";
+  ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(c.x + R*Math.sin(ang), c.y - R*Math.cos(ang)); ctx.stroke();
+
+  // a target only moves on the scope when the sweep passes over it, like the real thing
+  const prev = SC.angle; SC.angle = ang;
+  const crossed = (lat, lon)=>{
+    const b = toRad(bearing(a.lat, a.lon, lat, lon));
+    return prev <= ang ? (b > prev && b <= ang) : (b > prev || b <= ang);
+  };
+  const dot = (ll, size, color, alpha)=>{
+    const q = SC.map.latLngToContainerPoint(ll);
+    ctx.globalAlpha = alpha; ctx.fillStyle = color;
+    ctx.fillRect(Math.round(q.x - size/2), Math.round(q.y - size/2), size, size);
+    return q;
+  };
+
+  for (const tr of traffic.list){
+    const pos = project({ ...tr, at: traffic.at });
+    let P = SC.painted[tr.hex];
+    if (!P || crossed(pos[0], pos[1])) P = SC.painted[tr.hex] = { ll:pos, at:now };
+    dot(P.ll, 2, "#58d854", clamp(1 - (now - P.at)/SWEEP_MS * 0.8, 0.25, 1));
+  }
+
+  for (const s of ["E","K"]){
+    const f = G.picks[s]; if (!f) continue;
+    const p = live[s] || { ...f, at: now };
+    const landed = G.result?.winner === s || p.landed;
+    const pos = G.result?.winner === s ? [a.lat, a.lon] : landed ? [p.lat, p.lon] : project(p);
+    let P = SC.painted["#"+s];
+    if (!P || landed || crossed(pos[0], pos[1])){
+      if (P && !landed){ SC.trails[s].push(P.ll); if (SC.trails[s].length > 10) SC.trails[s].shift(); }
+      P = SC.painted["#"+s] = { ll:pos, at:now };
+    }
+    const color = SEAT_COLOR[s];
+    SC.trails[s].forEach((ll, i)=> dot(ll, 2, color, .2 + .5*(i/SC.trails[s].length)));
+    const q = dot(P.ll, 4, color, landed ? 1 : clamp(1 - (now - P.at)/SWEEP_MS * 0.5, 0.5, 1));
+    // ATC data block: callsign, then altitude in hundreds of feet and ground speed
+    // tag points away from the field so it never covers the airport
+    const vx = q.x - c.x, vy = q.y - c.y, far = Math.hypot(vx, vy) > 6;
+    let right = far ? vx >= 0 : s === "K", up = far ? vy <= 0 : true;
+    const tw = ctx.measureText(`${shortName(s)} ${f.flight}`).width;
+    if (right && q.x + 12 + tw > W - 2) right = false; else if (!right && q.x - 12 - tw < 2) right = true;
+    if (up && q.y - 28 < 2) up = false; else if (!up && q.y + 22 > H - 2) up = true;
+    const dx = right ? 12 : -12, dy = up ? -10 : 18;
+    ctx.globalAlpha = 1; ctx.strokeStyle = color; ctx.fillStyle = color;
+    ctx.beginPath(); ctx.moveTo(Math.round(q.x), Math.round(q.y)); ctx.lineTo(Math.round(q.x + dx), Math.round(q.y + dy)); ctx.stroke();
+    ctx.textAlign = right ? "left" : "right";
+    const alt = String(Math.round(Math.max(0, p.agl ?? p.alt ?? 0) / 100)).padStart(3, "0");
+    ctx.fillText(`${shortName(s)} ${f.flight}`, Math.round(q.x + dx), Math.round(q.y + dy - 8));
+    ctx.fillText(landed ? (Math.floor(now/400) % 2 ? "LANDED" : "") : `${alt} ${Math.round(p.gs || 0)}`, Math.round(q.x + dx), Math.round(q.y + dy));
+    ctx.textAlign = "left";
+  }
+
+  // the field
+  ctx.globalAlpha = 1; ctx.strokeStyle = "#fcfcfc"; ctx.fillStyle = "#fcfcfc";
+  ctx.strokeRect(Math.round(c.x) - 3.5, Math.round(c.y) - 3.5, 7, 7);
+  ctx.fillText(a.iata, Math.round(c.x + 7), Math.round(c.y + 12));
+}
+const SHORT_PHASE = { "HOLDING / VECTORS":"HOLDING", "FINAL APPROACH":"FINAL", "ACQUIRING":"ON RADAR…" };
+
 /* =================== rendering =================== */
 const BETS = [25, 50, 100, 250, 500, 1000, 2500];
 const mins = (m)=> Number.isFinite(m) ? `${Math.max(1, Math.round(m))} MIN` : "? MIN";
@@ -591,6 +740,10 @@ function render(){
   $("hudNameK").textContent = seatName("K");
   $("bankE").textContent = money(G.bank.E);
   $("bankK").textContent = money(G.bank.K);
+
+  const raceView = ["racing","done","over"].includes(G.phase) && G.picks.E && G.picks.K && G.race && G.board?.airport;
+  $("stage").classList.toggle("racing", !!raceView);
+  if (raceView) startScope(); else stopScope();
 
   renderBanner(); renderMenu();
   for (const s of ["E","K"]) placePlane(s);
@@ -677,12 +830,7 @@ function renderMenu(){
 
   if (G.phase === "racing"){
     el.innerHTML = `<h2>FIRST ONE ON THE GROUND AT ${esc(G.board.airport.iata)} WINS</h2>
-      <div class="live">${["K","E"].map(s=> `
-        <span class="n ${s === "K" ? "k" : ""}">${shortName(s)}</span>
-        <span>${esc(G.picks[s].flight)}<br><span class="st" id="st${s}">…</span></span>
-        <span id="eta${s}">…</span>`).join("")}
-      </div>
-      <div class="row say-line"><span>${me() ? `WIN <em>+${money(winAmount(me()))}</em> · LOSE <em>-${money(winAmount(opp(me())))}</em>` : `${money(G.bet)} ON IT`}</span></div>`;
+      <div class="row say-line" style="margin-top:0"><span>${me() ? `WIN <em>+${money(winAmount(me()))}</em> · LOSE <em>-${money(winAmount(opp(me())))}</em>` : `${money(G.bet)} ON IT`}</span></div>`;
     return;
   }
 
@@ -709,18 +857,28 @@ function renderMenu(){
 /* 1 Hz: move the planes and update the race readout between real fixes */
 function raceTick(){
   for (const s of ["E","K"]) placePlane(s);
-  if (G.phase !== "racing" || !G.board?.airport) return;
+  if (!["racing","done","over"].includes(G.phase) || !G.board?.airport || !G.picks.E || !G.picks.K) return;
   const a = G.board.airport;
+  const etas = {};
   for (const s of ["E","K"]){
-    const st = $("st"+s), eta = $("eta"+s); if (!st) continue;
-    const p = live[s];
-    if (!p){ st.textContent = "FINDING IT ON RADAR…"; continue; }
-    if (p.landed){ st.textContent = "ON THE GROUND"; eta.textContent = "DOWN"; continue; }
-    const pos = project(p);
-    const dist = nm(pos[0], pos[1], a.lat, a.lon);
-    const ft = Math.max(0, Math.round(p.agl ?? p.alt));
-    st.textContent = `${ft >= 1000 ? (Math.round(ft/100)*100).toLocaleString() : ft} FT · ${miles(dist)} MI · ${flightPhase(s)}`;
-    eta.textContent = "~" + mins(estEta(dist, p.gs));
+    const p = live[s] || { ...G.picks[s], at: Date.now(), agl: G.picks[s].alt };
+    const landed = G.result?.winner === s || p.landed;
+    const pos = landed ? [a.lat, a.lon] : project(p);
+    const dist = landed ? 0 : nm(pos[0], pos[1], a.lat, a.lon);
+    const eta = landed ? 0 : estEta(dist, p.gs);
+    etas[s] = eta;
+    const ft = landed ? 0 : Math.max(0, Math.round(p.agl ?? p.alt ?? 0));
+    $("ralt"+s).textContent = String(ft >= 1000 ? Math.round(ft/100)*100 : ft);
+    const mi = dist * 1.15078;
+    $("rdist"+s).textContent = mi < 10 ? mi.toFixed(1) : String(Math.round(mi));
+    $("reta"+s).textContent = fmtClock(eta);
+    const ph = landed ? "LANDED" : flightPhase(s);
+    $("rph"+s).textContent = SHORT_PHASE[ph] || ph;
+  }
+  const lead = G.result ? G.result.winner : (live.E && live.K ? (etas.E <= etas.K ? "E" : "K") : null);
+  for (const s of ["E","K"]){
+    $("rp"+s).classList.toggle("leading", lead === s);
+    $("rp"+s).querySelector(".rtag span").textContent = G.result ? "WINNER" : "LEADING";
   }
 }
 
@@ -875,7 +1033,7 @@ function bootSolo(){
     if (G.phase !== "picking" || G.picks.E || G.picks.K || !controls || !G.board?.airport) return;
     if (Date.now() - (G.board.updatedAt||0) < 90_000) return;
     const b = await loadBoard(G.board.airport.iata);
-    if (b && G.phase === "picking" && !G.picks.E && !G.picks.K){ await commit({ board:b }); renderStatus(); }
+    if (b && G.phase === "picking" && !G.picks.E && !G.picks.K){ await commit({ board:b }); render(); }
   }, 15_000);
 
   const params = new URL(location.href).searchParams;

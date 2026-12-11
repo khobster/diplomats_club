@@ -215,14 +215,18 @@ async function board(iata){
 }
 
 /* ---------- /track ---------- */
-async function track(iata, hexes){
+async function track(iata, hexes, scope=false){
   const ap = AIRPORTS[iata];
   if (!ap) return json({ error:"unknown_airport" }, 400);
   const ids = hexes.slice(0, 4);
-  const byHex = Object.fromEntries(await Promise.all(ids.map(async h=> [h, await aircraftByHex(h)])));
+  const [hexResults, area] = await Promise.all([
+    Promise.all(ids.map(async h=> [h, await aircraftByHex(h)])),
+    scope ? aircraftNear(ap.lat, ap.lon, 70) : Promise.resolve(null),
+  ]);
+  const byHex = Object.fromEntries(hexResults);
   // The hex lookup blinks empty now and then; before calling a plane gone, sweep the area around the field
   if (ids.some(h=> !byHex[h]?.lat)){
-    const near = await aircraftNear(ap.lat, ap.lon, 120);
+    const near = area || await aircraftNear(ap.lat, ap.lon, 120);
     for (const h of ids){
       const hit = near?.ac?.find(x=> (x.hex||"").toLowerCase() === h);
       if (hit) byHex[h] = hit;
@@ -254,7 +258,13 @@ async function track(iata, hexes){
       landed,
     };
   });
-  return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out }, 200, TRACK_TTL_S);
+  // Everything else in the sky around the field, for the radar scope
+  const traffic = scope && area ? area.ac
+    .filter(a=> a.lat != null && a.alt_baro !== "ground" && !ids.includes((a.hex||"").toLowerCase()))
+    .sort((x,y)=> nm(x.lat, x.lon, ap.lat, ap.lon) - nm(y.lat, y.lon, ap.lat, ap.lon))
+    .slice(0, 80)
+    .map(a=> ({ hex:(a.hex||"").toLowerCase(), cs:(a.flight||"").trim(), lat:a.lat, lon:a.lon, alt:Number(a.alt_baro)||0, gs:Math.round(Number(a.gs)||0), track:a.track ?? 0 })) : undefined;
+  return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out, traffic }, 200, TRACK_TTL_S);
 }
 
 export default {
@@ -267,7 +277,7 @@ export default {
       if (url.pathname === "/track"){
         const hexes = (url.searchParams.get("hex") || "").toLowerCase().split(",").filter(h=>/^[0-9a-f]{6}$/.test(h));
         if (!hexes.length) return json({ error:"no_hex" }, 400);
-        return await track(iata, hexes);
+        return await track(iata, hexes, url.searchParams.get("scope") === "1");
       }
       if (url.pathname === "/airports") return json(AIRPORTS, 200, 3600);
       return json({ ok:true, endpoints:["/board?airport=JFK","/track?airport=JFK&hex=abc123","/airports"] });
