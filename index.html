@@ -48,8 +48,9 @@
     .scene svg.layer{position:absolute; inset:0; width:100%; height:100%; shape-rendering:crispEdges}
     /* the lounge is 256x128 scene units and one unit is one sprite pixel; both sprites are mirrored to face each other */
     .couch{position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated; pointer-events:none}
-    .guy{position:absolute; top:31.25%; width:37.5%; aspect-ratio:1; z-index:4}
-    #guyE{left:17.97%} #guyK{left:46.09%}
+    .guy{position:absolute; width:37.5%; z-index:4}
+    #guyE{left:17.97%; top:28.9%; aspect-ratio:1}            /* 96x96 frames, last row lands on the frame bottom */
+    #guyK{left:46.09%; top:21.9%; aspect-ratio:96/104}       /* 96x104 frames: room for the hair */
     .guy .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated; transform:scaleX(-1)}
     .plane{position:absolute; width:8%; aspect-ratio:2/1; transform:translate(-50%,-50%); z-index:1; transition:left 1s linear, top 1s linear}
     .plane svg{width:100%; height:100%; shape-rendering:crispEdges; display:block}
@@ -111,6 +112,7 @@
     .rport{position:relative; width:100%; aspect-ratio:1; background:var(--navy); border:2px solid var(--white)}
     .rport .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
     .rport .face{transform:scaleX(-1)}
+    .rpanel.K .rport .face{background-size:400% auto}
     .rname{font-size:9px} .rpanel.E .rname{color:var(--earl)} .rpanel.K .rname{color:var(--kess)}
     .rfl{font-size:8px; color:var(--white)}
     .rled{display:flex; flex-direction:column; align-items:center; border:2px solid #503000; padding:3px 2px}
@@ -268,6 +270,6 @@
       <a href="#" id="resetBank">RESET MONEY</a>
     </div>
   </div>
-  <script src="./game.js?v=couch3" type="module"></script>
+  <script src="./game.js?v=cast4" type="module"></script>
 </body>
 </html>

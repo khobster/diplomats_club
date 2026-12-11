@@ -84,8 +84,9 @@ function toast(msg, ms=3200){
 
 /* =================== the cast =================== */
 const CAST = {
-  E: { name:"Earl", idle:"./cajun_idle.png", talk:"./cajun_talk.png" },
-  K: { name:"Kessler", idle:"./kessler_idle.png", talk:"./kessler_talk.png" },
+  // built from the original cajun_/kessler_ sheets by tools/cast.py
+  E: { name:"Earl", idle:"./earl_idle.png", talk:"./earl_talk.png" },
+  K: { name:"Kessler", idle:"./kramer_idle.png", talk:"./kramer_talk.png" },
 };
 const LINES = {
   E: {
@@ -785,7 +786,7 @@ function render(){
   ab.textContent = G.phase === "airport" ? "AIRPORT?" : (G.board?.airport?.iata || G.airport);
   ab.disabled = !canSwitch || !canPickAirport();
   if (G.phase === "airport") loadHot();
-  $("aptLabel").textContent = ["airport","loading"].includes(G.phase) ? G.airport : (G.board?.airport?.iata || G.airport);
+  $("aptLabel").textContent = G.phase === "airport" ? "" : G.phase === "loading" ? G.airport : (G.board?.airport?.iata || G.airport);
   $("hudNameE").textContent = mode === "room" ? nameOf("E") : seatName("E");
   $("hudNameK").textContent = mode === "room" ? nameOf("K") : seatName("K");
   $("bankE").textContent = money(G.bank.E);
