@@ -97,11 +97,18 @@ async function getJSON(url, timeoutMs=9000){
 }
 
 /* Live aircraft near a point: adsb.fi is fast, adsb.lol is the backup (same readsb format) */
+let lastUpstream = null;
 async function aircraftNear(lat, lon, radiusNm){
   const fi = await getJSON(`https://opendata.adsb.fi/api/v2/lat/${lat}/lon/${lon}/dist/${radiusNm}`, 7000);
   if (Array.isArray(fi?.aircraft)) return { ac: fi.aircraft, src:"adsb.fi" };
-  const lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 14000);
-  if (Array.isArray(lol?.ac)) return { ac: lol.ac, src:"adsb.lol" };
+  let lol;
+  for (let t = 0; t < 3; t++){
+    lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 14000);
+    if (Array.isArray(lol?.ac)) return { ac: lol.ac, src:"adsb.lol" };
+    if (lol?._status === "timeout") break;
+    await new Promise(r=> setTimeout(r, 700 * (t + 1)));   // brief throttles clear in a second or two
+  }
+  lastUpstream = { fi: fi?._status ?? "bad_shape", lol: lol?._status ?? "bad_shape" };
   return null;
 }
 async function aircraftByHex(hex){
@@ -147,7 +154,7 @@ async function board(iata){
   if (!ap) return json({ error:"unknown_airport" }, 400);
 
   const raw = await aircraftNear(ap.lat, ap.lon, 220);
-  if (!raw) return json({ error:"upstream_failed" }, 503);
+  if (!raw) return json({ error:"upstream_failed", upstream: lastUpstream }, 503);
 
   // Physical prefilter: airborne airliners, pointed at the field, not climbing out, not overflying high
   const pre = [];
@@ -267,6 +274,63 @@ async function track(iata, hexes, scope=false){
   return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out, traffic }, 200, TRACK_TTL_S);
 }
 
+/* Which lounges have the best races right now? A cheap scan: same physical arrival filter as the
+   board, no route lookups. Scores tight finishes: two arrivals landing within ~90 seconds of each other. */
+const HOT = new Map();   // iata -> { at, row }, per isolate
+async function hotOne(iata){
+  const ap = AIRPORTS[iata];
+  const hit = HOT.get(iata);
+  if (hit && Date.now() - hit.at < 90 * 1000) return hit.row;
+  const lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/80`, 9000);
+  if (!Array.isArray(lol?.ac)) return { iata, city: ap.city, n:0, close:0, neck:0, tight:null, score:0, down: lol?._status ?? "bad_shape" };
+  const etas = [];
+  for (const a of lol.ac){
+    const cs = (a.flight || "").trim();
+    if (!/^[A-Z]{3}\d{1,4}[A-Z]{0,2}$/.test(cs) || a.lat == null || a.alt_baro === "ground") continue;
+    const gs = Number(a.gs) || 0, alt = Number(a.alt_baro) || 0;
+    if (gs < 140 || (a.baro_rate ?? 0) > 1200) continue;
+    const dist = nm(a.lat, a.lon, ap.lat, ap.lon);
+    if (dist < 12) continue;
+    // on a real descent profile for THIS field (roughly 3 miles per 1,000 ft), not cruising past it
+    const agl = alt - (ap.elev || 0);
+    if (agl > dist * 330 + 5000) continue;
+    if (agl > 12000 && (a.baro_rate ?? 0) > -300) continue;
+    if (angleDiff(bearing(a.lat, a.lon, ap.lat, ap.lon), a.track ?? 0) > 75) continue;
+    const eta = estEtaMin(dist, gs);
+    if (eta >= 5 && eta <= 25) etas.push(eta);
+  }
+  etas.sort((x,y)=> x - y);
+  let close = 0, neck = 0, tight = null;
+  for (let i = 0; i < etas.length; i++) for (let j = i + 1; j < etas.length && etas[j] - etas[i] <= 3; j++){
+    const d = etas[j] - etas[i];
+    neck++; if (d <= 1.5) close++;
+    if (tight == null || d < tight) tight = d;
+  }
+  const n = etas.length;
+  const row = { iata, city: ap.city, n, close, neck, tight: tight == null ? null : Math.round(tight * 60),
+    // a game only needs a handful of tight pairs, so past that point a monster hub isn't "more fun"
+    score: n < 3 ? 0 : Math.min(close, 6) * 3 + Math.min(neck, 10) + Math.min(n, 12) * 0.5 };
+  HOT.set(iata, { at: Date.now(), row });
+  return row;
+}
+// The feed throttles bursts, so scan 4 at a time, then give anything refused one more try
+async function hot(codes){
+  // airports that share a sky with a bigger neighbor (LGA/EWR, MDW, IAD/BWI, FLL) add nothing to "where's the action"
+  const SHARED = new Set(["LGA","EWR","MDW","IAD","BWI","FLL"]);
+  const ids = (codes[0] === "ALL" ? Object.keys(AIRPORTS).filter(c=> !SHARED.has(c)) : codes.filter(c=> AIRPORTS[c])).slice(0, 32);
+  if (!ids.length) return json({ error:"no_airports" }, 400);
+  const out = {}, queue = ids.slice();
+  await Promise.all(Array.from({ length:3 }, async ()=>{ while (queue.length){ const c = queue.shift(); out[c] = await hotOne(c); } }));
+  let budget = 48 - ids.length;   // stay under the free plan's 50 subrequests
+  for (const wait of [1500, 3000]){
+    const retry = ids.filter(c=> out[c].down).slice(0, budget);
+    if (!retry.length) break;
+    await new Promise(r=> setTimeout(r, wait));
+    for (const c of retry){ out[c] = await hotOne(c); budget--; }
+  }
+  return json({ updatedAt: Date.now(), airports: ids.map(c=> out[c]) }, 200, 60);
+}
+
 export default {
   async fetch(req, env, ctx){
     if (req.method === "OPTIONS") return new Response(null, { status:204, headers:CORS });
@@ -280,6 +344,7 @@ export default {
         return await track(iata, hexes, url.searchParams.get("scope") === "1");
       }
       if (url.pathname === "/airports") return json(AIRPORTS, 200, 3600);
+      if (url.pathname === "/hot") return await hot((url.searchParams.get("airports") || "").toUpperCase().split(","));
       return json({ ok:true, endpoints:["/board?airport=JFK","/track?airport=JFK&hex=abc123","/airports"] });
     }catch(e){
       return json({ error:"internal", message: String(e?.message || e) }, 500);

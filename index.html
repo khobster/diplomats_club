@@ -35,8 +35,13 @@
     /* status strip */
     .hud{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 12px; font-size:10px}
     .hud .e{color:var(--earl)} .hud .k{color:var(--kess)}
-    .hud select{background:var(--black); border:0; color:var(--white); cursor:pointer; font-size:10px; padding:0}
-    .hud select:disabled{cursor:not-allowed; opacity:.7}
+    .aptbtn{background:none; border:0; color:var(--white); cursor:pointer; font-size:10px; padding:0}
+    .aptbtn:hover:not(:disabled){color:var(--gold)}
+    .aptbtn:not(:disabled)::after{content:""; display:inline-block; margin-left:6px; vertical-align:2px; border:4px solid transparent; border-top:5px solid currentColor; border-bottom:0}
+    .aptbtn:disabled{cursor:default; opacity:.7}
+    .heat{font-size:9px} .heat.hot{color:var(--red)} .heat.warm{color:var(--gold)} .heat.slow{color:var(--gray)}
+    .aptgrid{display:grid; grid-template-columns:repeat(auto-fill, minmax(64px, 1fr)); gap:6px; margin:8px 0}
+    .aptgrid .nes{padding:7px 0; font-size:9px}
 
     /* the lounge */
     .scene{position:relative; width:100%; aspect-ratio:4/3; overflow:hidden; background:var(--black)}
@@ -151,7 +156,7 @@
       .stage.racing .dialog{left:3%; right:3%; bottom:auto; top:236px}
       .title{font-size:10px}
       .hud{font-size:8px; padding:6px 10px}
-      .hud select{font-size:8px}
+      .aptbtn{font-size:8px}
       .dialog{font-size:8px; padding:6px 8px}
       .banner{font-size:9px; padding:6px 8px}
       .banner.big{font-size:13px}
@@ -168,7 +173,7 @@
 
     <div class="hud">
       <span><span class="e" id="hudNameE">EARL</span> <span id="bankE">$0</span></span>
-      <select id="airportSel" aria-label="Airport"></select>
+      <button class="aptbtn" id="airportBtn" aria-label="Change airport">JFK ▾</button>
       <span><span class="k" id="hudNameK">YOU</span> <span id="bankK">$0</span></span>
     </div>
 

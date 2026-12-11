@@ -17,6 +17,9 @@ const AIRPORTS = [
   ["BNA","Nashville"],["AUS","Austin"],["TPA","Tampa"],["FLL","Fort Lauderdale"],["CHS","Charleston"],
 ];
 const BUSY = ["JFK","ATL","ORD","DFW","LAX","DEN","CLT","LAS","EWR","MCO","SEA","SFO","MIA"];
+// Airports that share a sky: only suggest one of each
+const METRO = { JFK:"NYC", LGA:"NYC", EWR:"NYC", DCA:"WAS", IAD:"WAS", BWI:"WAS", ORD:"CHI", MDW:"CHI", MIA:"SFL", FLL:"SFL" };
+const SUGGEST = 4;
 
 const SOLO_START = { E: 2500, K: 1000 };   // Earl has deep pockets
 const ROOM_START = { E: 1000, K: 1000 };
@@ -140,7 +143,7 @@ function freshState(kind){
     airport: store.get("dl.airport") || "JFK",
     bank: { ...(kind === "room" ? ROOM_START : SOLO_START) },
     turn: "K",
-    phase: "loading",           // loading | picking | line | racing | done | over
+    phase: "airport",           // airport | loading | picking | line | racing | done | over
     board: null,                // { flights, updatedAt, airport }
     picks: { E:null, K:null },  // full flight objects
     bet: 100,
@@ -290,9 +293,14 @@ async function loadBoard(iata, { auto=false } = {}){
   let best = null;   // auto mode wants 3+ flights, but settles for the best 2-flight board it saw
   for (let i = 0; i < tryList.length && i < 6; i++){
     const code = tryList[i];
-    setStatus(i === 0 ? `Checking the arrivals board at ${code}…` : `Slow night at ${tryList[i-1]}. Trying ${code}…`);
+    setStatus(i === 0 ? `CHECKING THE ARRIVALS BOARD AT ${code}…` : `SLOW NIGHT AT ${tryList[i-1]}. TRYING ${code}…`);
     try{
-      const b = await getJSON(`${API}/board?airport=${code}`, 30000);
+      // the free feed sometimes hiccups for a second; retry before giving up on the airport
+      let b;
+      for (let t = 0; t < 3; t++){
+        try{ b = await getJSON(`${API}/board?airport=${code}`, 30000); break; }
+        catch(e){ if (t === 2) throw e; await new Promise(r=> setTimeout(r, 2000 * (t + 1))); }
+      }
       const n = (b.flights || []).length;
       const board = { airport: b.airport, flights: b.flights, updatedAt: b.updatedAt || Date.now() };
       if (n >= (auto ? 3 : 2)){ store.set("dl.airport", code); return board; }
@@ -311,11 +319,48 @@ async function newRound({ auto=false, airport } = {}){
   await commit({ phase:"loading", airport:code, picks:{E:null,K:null}, odds:null, race:null, result:null });
   const board = await loadBoard(code, { auto });
   if (!board){
-    await commit({ phase:"picking", board:{ airport: G.board?.airport || null, flights:[], updatedAt:Date.now() } });
-    setStatus(`Not enough verified arrivals at ${code} right now. Pick another lounge.`);
+    await commit({ phase:"airport" });
+    toast(`Not enough verified arrivals at ${code} right now. Pick another airport.`, 4500);
     return;
   }
   await commit({ phase:"picking", airport: board.airport.iata, board });
+}
+
+/* =================== airport picker =================== */
+// Suggests the lounges with the most neck-and-neck arrivals right now (worker /hot)
+let hot = { list:null, at:0, busy:false, all:false };
+async function loadHot(){
+  if (hot.busy || (hot.list && Date.now() - hot.at < 120000)) return;
+  const saved = store.get("dl.hot");   // reuse a recent scan: the free feed doesn't like being asked twice
+  if (!hot.list && saved?.list?.length && Date.now() - saved.at < 10 * 60000){ hot.list = saved.list; hot.at = saved.at; render(); return; }
+  hot.busy = true;
+  const res = await getJSON(`${API}/hot?airports=ALL`, 30000).catch(()=> null);
+  const rows = (res?.airports || []).filter(r=> !r.down);
+  if (rows.length){
+    rows.forEach(r=> r.jitter = Math.random());
+    rows.sort((a,b)=> b.score - a.score || a.jitter - b.jitter);
+    const seen = new Set(), pick = [];
+    for (const r of rows){
+      if (r.score <= 0 || pick.length >= SUGGEST) continue;
+      const m = METRO[r.iata] || r.iata; if (seen.has(m)) continue;
+      seen.add(m); pick.push(r);
+    }
+    hot.list = pick;
+    store.set("dl.hot", { list: pick, at: Date.now() });
+  } else hot.list = [];
+  hot.at = Date.now(); hot.busy = false;
+  render();
+}
+const canPickAirport = ()=> mode === "solo" || (!!mySeat && mySeat === G.turn);
+function chooseAirport(code){
+  if (!canPickAirport()) return;
+  store.set("dl.airport", code);
+  hot.all = false;
+  newRound({ airport: code });
+}
+function backToAirports(){
+  stopPolling();
+  commit({ phase:"airport", picks:{ E:null, K:null }, odds:null, race:null, result:null });
 }
 
 /* Whose pick is it right now? First the turn-holder, then the other seat */
@@ -729,11 +774,12 @@ function possessive(s){ return isMine(s) ? "YOUR" : seatName(s) + "'S"; }
 function winAmount(s){ return s === G.odds?.fav ? G.bet : Math.round(G.bet * (G.odds?.mult || 1)); }
 
 function render(){
-  const sel = $("airportSel");
-  if (sel.value !== G.airport) sel.value = G.airport;
   const canSwitch = (G.phase === "picking" && !G.picks.E && !G.picks.K) || G.phase === "done" || G.phase === "over";
-  sel.disabled = !canSwitch || (mode === "room" && !mySeat);
-  $("aptLabel").textContent = G.board?.airport?.iata || G.airport;
+  const ab = $("airportBtn");
+  ab.textContent = G.phase === "airport" ? "AIRPORT?" : (G.board?.airport?.iata || G.airport);
+  ab.disabled = !canSwitch || !canPickAirport();
+  if (G.phase === "airport") loadHot();
+  $("aptLabel").textContent = ["airport","loading"].includes(G.phase) ? G.airport : (G.board?.airport?.iata || G.airport);
   $("hudNameE").textContent = mode === "room" ? nameOf("E") : seatName("E");
   $("hudNameK").textContent = mode === "room" ? nameOf("K") : seatName("K");
   $("bankE").textContent = money(G.bank.E);
@@ -754,6 +800,7 @@ function render(){
 function renderBanner(){
   const who = picker();
   switch (G.phase){
+    case "airport": return setBanner(canPickAirport() ? "PICK AN AIRPORT" : `${shortName(G.turn)} IS PICKING`);
     case "loading": return setBanner("LOADING…");
     case "picking":
       if (!G.board?.flights?.length) return setBanner("");
@@ -767,17 +814,45 @@ let menuKey = "";
 function renderMenu(){
   const el = $("menu");
   const who = picker();
-  const key = JSON.stringify([G.phase, G.board?.updatedAt, G.picks.E?.hex, G.picks.K?.hex, G.odds, G.bet, G.result?.at, who, mySeat, G.bank]);
+  const key = JSON.stringify([G.phase, G.board?.updatedAt, G.picks.E?.hex, G.picks.K?.hex, G.odds, G.bet, G.result?.at, who, mySeat, G.bank, hot.at, hot.all, G.turn]);
   if (key === menuKey) return;
   menuKey = key;
+
+  if (G.phase === "airport"){
+    if (!canPickAirport()){ el.innerHTML = `<h2>${esc(nameOf(G.turn))} IS PICKING THE AIRPORT…</h2>`; return; }
+    const grid = `<div class="aptgrid">${AIRPORTS.map(([c,n])=> `<button class="nes" data-apt="${c}" title="${esc(n)}">${c}</button>`).join("")}</div>`;
+    if (!hot.list && !hot.all){
+      el.innerHTML = `<h2>PICK AN AIRPORT</h2><div class="say-line">SCANNING THE SKIES FOR CLOSE RACES…</div>
+        <button class="opt" id="aptMore"><span class="cur">▶</span><span>OTHER AIRPORTS</span><span></span></button>`;
+      $("aptMore").onclick = ()=>{ hot.all = true; renderMenu(); };
+      return;
+    }
+    if (!hot.list?.length || hot.all){
+      el.innerHTML = `<h2>PICK AN AIRPORT</h2>${grid}` + (hot.list?.length ? `<div class="row"><span></span><button class="nes" id="aptBack">BEST RACES</button></div>` : "");
+    } else {
+      const heat = (r)=> r.score >= 25 ? ["HOT","hot"] : r.score >= 12 ? ["WARM","warm"] : ["SLOW","slow"];
+      el.innerHTML = `<h2>WHERE ARE THE BEST RACES RIGHT NOW?</h2>` + hot.list.map(r=>{
+        const [h, cls] = heat(r);
+        return `<button class="opt" data-apt="${r.iata}">
+          <span class="cur">▶</span>
+          <span>${esc(r.city.toUpperCase())}<small>${r.iata} · ${r.n} PLANES DUE IN THE NEXT 25 MIN</small></span>
+          <span class="heat ${cls}">${h}</span>
+        </button>`;
+      }).join("") + `<button class="opt" id="aptMore"><span class="cur">▶</span><span>OTHER AIRPORTS</span><span></span></button>`;
+    }
+    el.querySelectorAll("[data-apt]").forEach(b=> b.onclick = ()=> chooseAirport(b.dataset.apt));
+    if ($("aptMore")) $("aptMore").onclick = ()=>{ hot.all = true; renderMenu(); };
+    if ($("aptBack")) $("aptBack").onclick = ()=>{ hot.all = false; renderMenu(); };
+    return;
+  }
 
   if (G.phase === "loading"){ el.innerHTML = `<h2>CHECKING THE ARRIVALS BOARD…</h2>`; return; }
 
   if (G.phase === "picking"){
     const flights = (G.board?.flights || []).slice(0, 5);
     if (!flights.length){
-      el.innerHTML = `<h2>NO PLANES COMING IN AT ${esc(G.airport)} RIGHT NOW.</h2><button class="nes" id="busyBtn">TRY A BUSY AIRPORT</button>`;
-      $("busyBtn").onclick = ()=> newRound({ auto:true, airport: BUSY.find(x=> x !== G.airport) });
+      el.innerHTML = `<h2>NO PLANES COMING IN AT ${esc(G.airport)} RIGHT NOW.</h2><button class="nes" id="busyBtn">PICK ANOTHER AIRPORT</button>`;
+      $("busyBtn").onclick = backToAirports;
       return;
     }
     const myTurn = who && isMine(who);
@@ -844,7 +919,11 @@ function renderMenu(){
     }
     const canNext = mode === "solo" || !!mySeat;
     el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}</div>
-      ${canNext ? `<div class="row"><span></span><button class="nes go" id="nextBtn">${btn}</button></div>` : ""}`;
+      ${canNext ? `<div class="row"><button class="nes" id="newAptBtn" ${canPickAirport() ? "" : "hidden"}>NEW AIRPORT</button><button class="nes go" id="nextBtn">${btn}</button></div>` : ""}`;
+    if (canNext && $("newAptBtn")) $("newAptBtn").onclick = async ()=>{
+      if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K" });
+      backToAirports();
+    };
     if (canNext) $("nextBtn").onclick = async ()=>{
       if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K" });
       newRound();
@@ -967,7 +1046,7 @@ async function joinRoom(id, hint, creating=false){
     if (mySeat && document.activeElement !== ni) ni.value = nameOf(mySeat);
     render();
     // first visitor with an empty room deals the first board
-    if (first && mySeat === G.turn && (!G.board || G.phase === "loading")) newRound({ auto:true, airport:G.airport });
+    if (first && mySeat === G.turn && G.phase === "loading" && !G.board) commit({ phase:"airport" });
     if (first && creating){ say("E", "A friend, huh? Fine. Sit down, both of you."); }
     first = false;
   }, (err)=>{ console.error("[DL] snapshot", err); toast("Lost the room connection. Reload to rejoin."); });
@@ -1036,16 +1115,14 @@ function bootSolo(){
     }
     if (G.phase === "over"){ render(); return; }
   }
-  G.phase = "loading";
+  if (!["picking","line","done"].includes(G.phase) || !G.board?.airport) G = { ...G, phase:"airport", picks:{ E:null, K:null }, odds:null, race:null, result:null };
+  saveSolo();
   render();
   say("E", line("E","hello")); setTimeout(()=> say("K", line("K","hello")), 1800);
-  newRound({ auto:true, airport: G.airport });
 }
 
 (function init(){
-  const sel = $("airportSel");
-  sel.innerHTML = AIRPORTS.map(([c,n])=> `<option value="${c}">${c}</option>`).join("");
-  sel.addEventListener("change", ()=>{ store.set("dl.airport", sel.value); newRound({ airport: sel.value }); });
+  $("airportBtn").addEventListener("click", backToAirports);
   $("friendBtn").addEventListener("click", createRoom);
   $("copyInvite").addEventListener("click", copyInvite);
   $("leaveRoom").addEventListener("click", leaveRoom);
