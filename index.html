@@ -46,10 +46,12 @@
     /* the lounge */
     .scene{position:relative; width:100%; aspect-ratio:8/7; overflow:hidden; background:var(--black)}
     .scene svg.layer{position:absolute; inset:0; width:100%; height:100%; shape-rendering:crispEdges}
-    .guy{position:absolute; top:38.1%; width:20%; aspect-ratio:1; z-index:3}
-    #guyE{left:15%} #guyK{left:65%}
-    .guy .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
-    #guyK .face{transform:scaleX(-1)}
+    /* seated figures are drawn on the sprites' 96px grid: a 150x142 canvas, 0.72 scene units per sprite pixel */
+    .guy{position:absolute; top:30.9%; width:42.19%; aspect-ratio:150/142; z-index:3; transform:scaleX(-1)}
+    #guyE{left:-0.9%} #guyK{left:55.9%}
+    .guy .seat{position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated; pointer-events:none}
+    .guy .face{position:absolute; top:0; width:64%; height:67.6%; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
+    #guyE .face{left:29.33%} #guyK .face{left:5.33%}
     .plane{position:absolute; width:8%; aspect-ratio:2/1; transform:translate(-50%,-50%); z-index:1; transition:left 1s linear, top 1s linear}
     .plane svg{width:100%; height:100%; shape-rendering:crispEdges; display:block}
     .plane .tag{position:absolute; left:50%; top:-13px; transform:translateX(-50%); font-size:7px; white-space:nowrap; text-shadow:1px 0 #000,-1px 0 #000,0 1px #000,0 -1px #000}
@@ -108,7 +110,7 @@
     @keyframes blink{50%{opacity:0}}
     .rport{position:relative; width:100%; aspect-ratio:1; background:var(--navy); border:2px solid var(--white)}
     .rport .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
-    .rpanel.K .rport .face{transform:scaleX(-1)}
+    .rport .face{transform:scaleX(-1)}
     .rname{font-size:9px} .rpanel.E .rname{color:var(--earl)} .rpanel.K .rname{color:var(--kess)}
     .rfl{font-size:8px; color:var(--white)}
     .rled{display:flex; flex-direction:column; align-items:center; border:2px solid #503000; padding:3px 2px}
@@ -198,10 +200,10 @@
         <rect x="120" y="108" width="136" height="6" fill="#7c7c7c"/>
         <g fill="#fcfcfc"><rect x="128" y="110" width="8" height="2"/><rect x="144" y="110" width="8" height="2"/><rect x="160" y="110" width="8" height="2"/><rect x="176" y="110" width="8" height="2"/><rect x="192" y="110" width="8" height="2"/><rect x="208" y="110" width="8" height="2"/></g>
         <!-- tower -->
-        <rect x="226" y="80" width="6" height="28" fill="#bcbcbc"/>
-        <rect x="221" y="72" width="16" height="8" fill="#bcbcbc"/><rect x="223" y="74" width="12" height="4" fill="#0000bc"/>
-        <rect x="219" y="70" width="20" height="2" fill="#7c7c7c"/>
-        <text id="aptLabel" x="229" y="66" font-family="'Press Start 2P'" font-size="5" fill="#fcfcfc" text-anchor="middle">JFK</text>
+        <rect x="136" y="80" width="6" height="28" fill="#bcbcbc"/>
+        <rect x="131" y="72" width="16" height="8" fill="#bcbcbc"/><rect x="133" y="74" width="12" height="4" fill="#0000bc"/>
+        <rect x="129" y="70" width="20" height="2" fill="#7c7c7c"/>
+        <text id="aptLabel" x="139" y="66" font-family="'Press Start 2P'" font-size="5" fill="#fcfcfc" text-anchor="middle">JFK</text>
       </svg>
 
       <div class="plane" id="planeE" style="display:none"></div>
@@ -222,26 +224,17 @@
         <!-- carpet -->
         <rect x="0" y="140" width="256" height="84" fill="#0000bc"/>
         <g fill="#f8b800"><rect x="12" y="148" width="2" height="2"/><rect x="40" y="160" width="2" height="2"/><rect x="68" y="148" width="2" height="2"/><rect x="96" y="160" width="2" height="2"/><rect x="124" y="148" width="2" height="2"/><rect x="152" y="160" width="2" height="2"/><rect x="180" y="148" width="2" height="2"/><rect x="208" y="160" width="2" height="2"/><rect x="236" y="148" width="2" height="2"/><rect x="26" y="174" width="2" height="2"/><rect x="82" y="174" width="2" height="2"/><rect x="138" y="174" width="2" height="2"/><rect x="194" y="174" width="2" height="2"/><rect x="250" y="174" width="2" height="2"/><rect x="12" y="188" width="2" height="2"/><rect x="68" y="188" width="2" height="2"/><rect x="124" y="188" width="2" height="2"/><rect x="180" y="188" width="2" height="2"/><rect x="236" y="188" width="2" height="2"/><rect x="40" y="202" width="2" height="2"/><rect x="96" y="202" width="2" height="2"/><rect x="152" y="202" width="2" height="2"/><rect x="208" y="202" width="2" height="2"/><rect x="26" y="216" width="2" height="2"/><rect x="82" y="216" width="2" height="2"/><rect x="138" y="216" width="2" height="2"/><rect x="194" y="216" width="2" height="2"/><rect x="250" y="216" width="2" height="2"/></g>
-        <!-- chair backs -->
-        <rect x="34" y="104" width="60" height="44" fill="#ac7c00"/><rect x="35" y="103" width="58" height="1" fill="#ac7c00"/><rect x="36" y="104" width="56" height="3" fill="#f8b800"/><rect x="34" y="146" width="60" height="2" fill="#503000"/><rect x="42" y="112" width="2" height="2" fill="#503000"/><rect x="53" y="112" width="2" height="2" fill="#503000"/><rect x="64" y="112" width="2" height="2" fill="#503000"/><rect x="75" y="112" width="2" height="2" fill="#503000"/><rect x="86" y="112" width="2" height="2" fill="#503000"/>
-        <rect x="162" y="104" width="60" height="44" fill="#ac7c00"/><rect x="163" y="103" width="58" height="1" fill="#ac7c00"/><rect x="164" y="104" width="56" height="3" fill="#f8b800"/><rect x="162" y="146" width="60" height="2" fill="#503000"/><rect x="170" y="112" width="2" height="2" fill="#503000"/><rect x="181" y="112" width="2" height="2" fill="#503000"/><rect x="192" y="112" width="2" height="2" fill="#503000"/><rect x="203" y="112" width="2" height="2" fill="#503000"/><rect x="214" y="112" width="2" height="2" fill="#503000"/>
         <!-- table + drinks -->
-        <rect x="112" y="142" width="32" height="4" fill="#ac7c00"/><rect x="126" y="146" width="4" height="18" fill="#503000"/><rect x="118" y="164" width="20" height="2" fill="#503000"/>
-        <rect x="116" y="134" width="6" height="2" fill="#fcfcfc"/><rect x="118" y="136" width="2" height="6" fill="#fcfcfc"/><rect x="117" y="135" width="4" height="1" fill="#b8f818"/>
-        <rect x="134" y="136" width="5" height="6" fill="#fcfcfc"/><rect x="139" y="137" width="2" height="3" fill="#fcfcfc"/><rect x="135" y="137" width="3" height="2" fill="#503000"/>
+        <rect x="112" y="152" width="32" height="4" fill="#ac7c00"/><rect x="126" y="156" width="4" height="18" fill="#503000"/><rect x="118" y="174" width="20" height="2" fill="#503000"/>
+        <rect x="116" y="144" width="6" height="2" fill="#fcfcfc"/><rect x="118" y="146" width="2" height="6" fill="#fcfcfc"/><rect x="117" y="145" width="4" height="1" fill="#b8f818"/>
+        <rect x="134" y="146" width="5" height="6" fill="#fcfcfc"/><rect x="139" y="147" width="2" height="3" fill="#fcfcfc"/><rect x="135" y="147" width="3" height="2" fill="#503000"/>
       </svg>
 
-      <div class="guy" id="guyE"><div class="face" data-seat="E"></div></div>
-      <div class="guy" id="guyK"><div class="face" data-seat="K"></div></div>
+      <!-- each seated figure: chair behind, animated sprite, legs in front; mirrored so they face each other -->
+      <div class="guy" id="guyE"><img class="seat" src="./earl_seat_back.png" alt=""><div class="face" data-seat="E"></div><img class="seat" src="./earl_seat_front.png" alt=""></div>
+      <div class="guy" id="guyK"><img class="seat" src="./kessler_seat_back.png" alt=""><div class="face" data-seat="K"></div><img class="seat" src="./kessler_seat_front.png" alt=""></div>
 
-      <!-- chair fronts and legs, in front of the guys -->
-      <svg class="layer" viewBox="0 0 256 224" preserveAspectRatio="none" aria-hidden="true" style="z-index:4">
-        <g><rect x="30" y="158" width="68" height="2" fill="#000000"/><rect x="32" y="136" width="64" height="14" fill="#ac7c00"/><rect x="32" y="136" width="64" height="2" fill="#f8b800"/><rect x="32" y="149" width="64" height="1" fill="#503000"/><rect x="24" y="128" width="10" height="30" fill="#ac7c00"/><rect x="25" y="127" width="8" height="1" fill="#ac7c00"/><rect x="25" y="128" width="8" height="2" fill="#f8b800"/><rect x="24" y="157" width="10" height="1" fill="#503000"/><rect x="32" y="131" width="1" height="26" fill="#503000"/><rect x="94" y="128" width="10" height="30" fill="#ac7c00"/><rect x="95" y="127" width="8" height="1" fill="#ac7c00"/><rect x="95" y="128" width="8" height="2" fill="#f8b800"/><rect x="94" y="157" width="10" height="1" fill="#503000"/><rect x="95" y="131" width="1" height="26" fill="#503000"/><rect x="28" y="158" width="4" height="4" fill="#503000"/><rect x="96" y="158" width="4" height="4" fill="#503000"/><rect x="158" y="158" width="68" height="2" fill="#000000"/><rect x="160" y="136" width="64" height="14" fill="#ac7c00"/><rect x="160" y="136" width="64" height="2" fill="#f8b800"/><rect x="160" y="149" width="64" height="1" fill="#503000"/><rect x="152" y="128" width="10" height="30" fill="#ac7c00"/><rect x="153" y="127" width="8" height="1" fill="#ac7c00"/><rect x="153" y="128" width="8" height="2" fill="#f8b800"/><rect x="152" y="157" width="10" height="1" fill="#503000"/><rect x="160" y="131" width="1" height="26" fill="#503000"/><rect x="222" y="128" width="10" height="30" fill="#ac7c00"/><rect x="223" y="127" width="8" height="1" fill="#ac7c00"/><rect x="223" y="128" width="8" height="2" fill="#f8b800"/><rect x="222" y="157" width="10" height="1" fill="#503000"/><rect x="223" y="131" width="1" height="26" fill="#503000"/><rect x="156" y="158" width="4" height="4" fill="#503000"/><rect x="224" y="158" width="4" height="4" fill="#503000"/></g>
-        <!-- Earl: gray suit pants, cowboy boots, legs sprawled like he owns the lounge -->
-        <g><rect x="52" y="131" width="24" height="5" fill="#7c7c7c"/><rect x="63" y="132" width="2" height="4" fill="#000000"/><rect x="52" y="136" width="10" height="6" fill="#7c7c7c"/><rect x="53" y="137" width="8" height="1" fill="#bcbcbc"/><rect x="52" y="141" width="10" height="1" fill="#000000"/><rect x="53" y="142" width="8" height="7" fill="#7c7c7c"/><rect x="60" y="142" width="1" height="7" fill="#000000"/><rect x="52" y="149" width="8" height="7" fill="#7c7c7c"/><rect x="59" y="149" width="1" height="7" fill="#000000"/><rect x="51" y="156" width="8" height="6" fill="#7c7c7c"/><rect x="58" y="156" width="1" height="6" fill="#000000"/><rect x="48" y="162" width="12" height="4" fill="#503000"/><rect x="50" y="162" width="7" height="1" fill="#ac7c00"/><rect x="48" y="166" width="12" height="1" fill="#000000"/><rect x="66" y="136" width="10" height="6" fill="#7c7c7c"/><rect x="67" y="137" width="8" height="1" fill="#bcbcbc"/><rect x="66" y="141" width="10" height="1" fill="#000000"/><rect x="67" y="142" width="8" height="7" fill="#7c7c7c"/><rect x="67" y="142" width="1" height="7" fill="#000000"/><rect x="68" y="149" width="8" height="7" fill="#7c7c7c"/><rect x="68" y="149" width="1" height="7" fill="#000000"/><rect x="69" y="156" width="8" height="6" fill="#7c7c7c"/><rect x="69" y="156" width="1" height="6" fill="#000000"/><rect x="68" y="162" width="12" height="4" fill="#503000"/><rect x="70" y="162" width="7" height="1" fill="#ac7c00"/><rect x="68" y="166" width="12" height="1" fill="#000000"/></g>
-        <!-- Kessler: khakis, knees together, ready to spring up -->
-        <g><rect x="185" y="131" width="22" height="5" fill="#fce0a8"/><rect x="195" y="132" width="2" height="4" fill="#ac7c00"/><rect x="185" y="136" width="10" height="6" fill="#fce0a8"/><rect x="186" y="137" width="8" height="1" fill="#fcfcfc"/><rect x="185" y="141" width="10" height="1" fill="#ac7c00"/><rect x="186" y="142" width="8" height="7" fill="#fce0a8"/><rect x="193" y="142" width="1" height="7" fill="#ac7c00"/><rect x="186" y="149" width="8" height="7" fill="#fce0a8"/><rect x="193" y="149" width="1" height="7" fill="#ac7c00"/><rect x="186" y="156" width="8" height="6" fill="#fce0a8"/><rect x="193" y="156" width="1" height="6" fill="#ac7c00"/><rect x="184" y="162" width="12" height="4" fill="#503000"/><rect x="186" y="162" width="7" height="1" fill="#881400"/><rect x="184" y="166" width="12" height="1" fill="#000000"/><rect x="197" y="136" width="10" height="6" fill="#fce0a8"/><rect x="198" y="137" width="8" height="1" fill="#fcfcfc"/><rect x="197" y="141" width="10" height="1" fill="#ac7c00"/><rect x="198" y="142" width="8" height="7" fill="#fce0a8"/><rect x="198" y="142" width="1" height="7" fill="#ac7c00"/><rect x="198" y="149" width="8" height="7" fill="#fce0a8"/><rect x="198" y="149" width="1" height="7" fill="#ac7c00"/><rect x="198" y="156" width="8" height="6" fill="#fce0a8"/><rect x="198" y="156" width="1" height="6" fill="#ac7c00"/><rect x="196" y="162" width="12" height="4" fill="#503000"/><rect x="198" y="162" width="7" height="1" fill="#881400"/><rect x="196" y="166" width="12" height="1" fill="#000000"/></g>
-      </svg>
+
 
     </div>
 
@@ -303,6 +296,6 @@
       <a href="#" id="resetBank">RESET MONEY</a>
     </div>
   </div>
-  <script src="./game.js?v=legs1" type="module"></script>
+  <script src="./game.js?v=seats2" type="module"></script>
 </body>
 </html>
