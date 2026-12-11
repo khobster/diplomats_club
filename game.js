@@ -283,7 +283,7 @@ function placePlane(s){
     pitch = (p.baroRate || 0) < -300 ? 8 : 0;
   }
   el.style.left = (x/256*100) + "%";
-  el.style.top = (y/192*100) + "%";
+  el.style.top = (y/224*100) + "%";
   el.querySelector("svg").style.transform = `rotate(${pitch}deg)`;
 }
 
