@@ -271,19 +271,19 @@ function placePlane(s){
   const p = live[s] || { ...f, at: Date.now(), agl: f.alt };
   const landed = G.result?.winner === s || p.landed;
   let x, y, pitch = 0;
-  if (landed){ x = 196; y = 107; }
+  if (landed){ x = 200; y = 76; }
   else {
     const a = G.board.airport, pos = project(p);
     const dist = nm(pos[0], pos[1], a.lat, a.lon);
     // one shared scale across the picture window: the farther plane starts at x=40, the runway threshold is x=140,
     // so whoever is closer to the airport is visibly ahead
     const far = Math.max(...["E","K"].map(k=> G.race?.startDist?.[k] || G.picks[k]?.distNm || 1), 1);
-    x = 140 - clamp(dist/far, 0, 1) * (140 - 40);
-    y = 105 - Math.pow(clamp((p.agl ?? p.alt ?? 0)/40000, 0, 1), 0.6) * 90;
+    x = 112 - clamp(dist/far, 0, 1) * (112 - 26);
+    y = 70 - Math.pow(clamp((p.agl ?? p.alt ?? 0)/40000, 0, 1), 0.6) * 56;
     pitch = (p.baroRate || 0) < -300 ? 8 : 0;
   }
   el.style.left = (x/256*100) + "%";
-  el.style.top = (y/224*100) + "%";
+  el.style.top = (y/128*100) + "%";
   el.querySelector("svg").style.transform = `rotate(${pitch}deg)`;
 }
 
@@ -345,8 +345,14 @@ async function loadHot(){
       const m = METRO[r.iata] || r.iata; if (seen.has(m)) continue;
       seen.add(m); pick.push(r);
     }
+    // a scan the feed partly refused can come back thin: top up with big hubs, which always have traffic
+    for (const c of BUSY){
+      if (pick.length >= SUGGEST) break;
+      const m = METRO[c] || c; if (seen.has(m)) continue;
+      seen.add(m); pick.push({ iata:c, city:(AIRPORTS.find(a=> a[0] === c) || [c, c])[1], n:null, score:0 });
+    }
     hot.list = pick;
-    store.set("dl.hot", { list: pick, at: Date.now() });
+    if (rows.length >= 15) store.set("dl.hot", { list: pick, at: Date.now() });
   } else hot.list = [];
   hot.at = Date.now(); hot.busy = false;
   render();
@@ -835,8 +841,8 @@ function renderMenu(){
         const [h, cls] = heat(r);
         return `<button class="opt" data-apt="${r.iata}">
           <span class="cur">▶</span>
-          <span>${esc(r.city.toUpperCase())}<small>${r.iata} · ${r.n} PLANES DUE IN THE NEXT 25 MIN</small></span>
-          <span class="heat ${cls}">${h}</span>
+          <span>${esc(r.city.toUpperCase())}<small>${r.iata} · ${r.n == null ? "BIG HUB, ALWAYS BUSY" : `${r.n} PLANES DUE IN THE NEXT 25 MIN`}</small></span>
+          <span class="heat ${cls}">${r.n == null ? "" : h}</span>
         </button>`;
       }).join("") + `<button class="opt" id="aptMore"><span class="cur">▶</span><span>OTHER AIRPORTS</span><span></span></button>`;
     }
@@ -1098,7 +1104,7 @@ function fitDesktop(){
   if (innerWidth < 900) return;
   const st = $("stage").getBoundingClientRect();
   const top = st.top + scrollY;
-  const z = clamp(Math.min((innerWidth * .94) / w.offsetWidth, (innerHeight - 12) / (top + st.height)), 1, 1.7);
+  const z = clamp(Math.min((innerWidth * .94) / w.offsetWidth, (innerHeight - 12) / (top + st.height + 230)), 1, 1.7);
   w.style.zoom = z.toFixed(3);
   if (SC.map) setTimeout(()=> SC.map.invalidateSize(), 0);
 }

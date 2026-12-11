@@ -44,22 +44,22 @@
     .aptgrid .nes{padding:7px 0; font-size:9px}
 
     /* the lounge */
-    .scene{position:relative; width:100%; aspect-ratio:8/7; overflow:hidden; background:var(--black)}
+    .scene{position:relative; width:100%; aspect-ratio:2/1; overflow:hidden; background:var(--black)}
     .scene svg.layer{position:absolute; inset:0; width:100%; height:100%; shape-rendering:crispEdges}
-    /* seated figures are drawn on the sprites' 96px grid: a 150x142 canvas, 0.72 scene units per sprite pixel */
-    .guy{position:absolute; top:30.9%; width:42.19%; aspect-ratio:150/142; z-index:3; transform:scaleX(-1)}
-    #guyE{left:-0.9%} #guyK{left:55.9%}
-    .guy .seat{position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated; pointer-events:none}
-    .guy .face{position:absolute; top:0; width:64%; height:67.6%; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated}
-    #guyE .face{left:29.33%} #guyK .face{left:5.33%}
+    /* the lounge is 256x128 scene units and one unit is one sprite pixel; both sprites are mirrored to face each other */
+    .couch{position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated; pointer-events:none}
+    .guy{position:absolute; top:31.25%; width:37.5%; aspect-ratio:1; z-index:4}
+    #guyE{left:17.97%} #guyK{left:46.09%}
+    .guy .face{position:absolute; inset:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated; transform:scaleX(-1)}
     .plane{position:absolute; width:8%; aspect-ratio:2/1; transform:translate(-50%,-50%); z-index:1; transition:left 1s linear, top 1s linear}
     .plane svg{width:100%; height:100%; shape-rendering:crispEdges; display:block}
     .plane .tag{position:absolute; left:50%; top:-13px; transform:translateX(-50%); font-size:7px; white-space:nowrap; text-shadow:1px 0 #000,-1px 0 #000,0 1px #000,0 -1px #000}
-    .banner{position:absolute; left:50%; top:19%; transform:translateX(-50%); background:var(--black); border:3px solid var(--white); padding:9px 12px; font-size:12px; text-align:center; max-width:80%; z-index:5}
+    .banner{position:absolute; left:50%; top:5%; transform:translateX(-50%); background:var(--black); border:3px solid var(--white); padding:9px 12px; font-size:12px; text-align:center; max-width:80%; z-index:5}
     .banner:empty{display:none}
     .banner.big{font-size:18px; color:var(--gold)}
-    .dialog{position:absolute; left:3%; right:3%; bottom:3%; background:var(--black); border:3px solid var(--white); box-shadow:0 0 0 3px var(--black); padding:8px 10px; min-height:20%; font-size:10px; line-height:1.9; z-index:6; display:none}
-    .dialog.show{display:block}
+    .dialog{position:relative; display:block; background:var(--black); border:3px solid var(--white); padding:8px 10px; min-height:66px; font-size:10px; line-height:1.9; z-index:6}
+    .stage.racing .dialog{position:absolute; display:none; bottom:3%; box-shadow:0 0 0 3px var(--black)}
+    .stage.racing .dialog.show{display:block}
     .dialog b{font-weight:400; display:block}
     .dialog.E b{color:var(--earl)} .dialog.K b{color:var(--kess)}
 
@@ -181,61 +181,33 @@
 
     <div class="stage" id="stage">
     <div class="scene" id="scene">
-      <!-- outside: sky, skyline, runway -->
-      <svg class="layer" viewBox="0 0 256 224" preserveAspectRatio="none" aria-hidden="true">
-        <rect width="256" height="224" fill="#3cbcfc"/>
-        <g fill="#fcfcfc">
-          <rect x="150" y="22" width="34" height="5"/><rect x="156" y="17" width="20" height="5"/><rect x="144" y="27" width="46" height="4"/>
-          <rect x="48" y="36" width="26" height="4"/><rect x="54" y="32" width="14" height="4"/><rect x="44" y="40" width="34" height="3"/>
-        </g>
-        <!-- distant skyline -->
-        <g fill="#0000bc">
-          <rect x="16" y="96" width="10" height="16"/><rect x="26" y="88" width="8" height="24"/><rect x="34" y="100" width="12" height="12"/>
-          <rect x="46" y="84" width="6" height="28"/><rect x="52" y="94" width="10" height="18"/><rect x="62" y="102" width="14" height="10"/>
-          <rect x="76" y="90" width="8" height="22"/><rect x="84" y="98" width="12" height="14"/><rect x="96" y="104" width="20" height="8"/>
-        </g>
-        <rect x="48" y="80" width="2" height="4" fill="#0000bc"/>
-        <!-- airfield -->
-        <rect x="0" y="108" width="256" height="12" fill="#00a800"/>
-        <rect x="120" y="108" width="136" height="6" fill="#7c7c7c"/>
-        <g fill="#fcfcfc"><rect x="128" y="110" width="8" height="2"/><rect x="144" y="110" width="8" height="2"/><rect x="160" y="110" width="8" height="2"/><rect x="176" y="110" width="8" height="2"/><rect x="192" y="110" width="8" height="2"/><rect x="208" y="110" width="8" height="2"/></g>
-        <!-- tower -->
-        <rect x="136" y="80" width="6" height="28" fill="#bcbcbc"/>
-        <rect x="131" y="72" width="16" height="8" fill="#bcbcbc"/><rect x="133" y="74" width="12" height="4" fill="#0000bc"/>
-        <rect x="129" y="70" width="20" height="2" fill="#7c7c7c"/>
-        <text id="aptLabel" x="139" y="66" font-family="'Press Start 2P'" font-size="5" fill="#fcfcfc" text-anchor="middle">JFK</text>
+      <!-- outside: sky, skyline, runway, tower -->
+      <svg class="layer" viewBox="0 0 256 128" preserveAspectRatio="none" aria-hidden="true">
+        <rect width="256" height="128" fill="#3cbcfc"/>
+        <g fill="#fcfcfc"><rect x="150" y="14" width="34" height="5"/><rect x="156" y="10" width="20" height="4"/><rect x="144" y="19" width="46" height="4"/><rect x="40" y="22" width="26" height="4"/><rect x="46" y="18" width="14" height="4"/><rect x="36" y="26" width="34" height="3"/></g>
+        <g fill="#0000bc"><rect x="16" y="60" width="10" height="16"/><rect x="26" y="52" width="8" height="24"/><rect x="34" y="64" width="12" height="12"/><rect x="46" y="48" width="6" height="28"/><rect x="48" y="44" width="2" height="4"/><rect x="52" y="58" width="10" height="18"/><rect x="62" y="66" width="14" height="10"/><rect x="76" y="56" width="8" height="20"/><rect x="84" y="62" width="12" height="14"/><rect x="96" y="68" width="20" height="8"/></g>
+        <rect x="0" y="74" width="256" height="10" fill="#00a800"/><rect x="110" y="73" width="146" height="6" fill="#7c7c7c"/>
+        <g fill="#fcfcfc"><rect x="118" y="76" width="8" height="1"/><rect x="134" y="76" width="8" height="1"/><rect x="150" y="76" width="8" height="1"/><rect x="166" y="76" width="8" height="1"/><rect x="182" y="76" width="8" height="1"/><rect x="198" y="76" width="8" height="1"/><rect x="214" y="76" width="8" height="1"/><rect x="230" y="76" width="8" height="1"/><rect x="246" y="76" width="8" height="1"/></g>
+        <rect x="130" y="50" width="6" height="24" fill="#bcbcbc"/><rect x="125" y="42" width="16" height="8" fill="#bcbcbc"/><rect x="127" y="44" width="12" height="4" fill="#0000bc"/><rect x="123" y="40" width="20" height="2" fill="#7c7c7c"/>
+        <text id="aptLabel" x="133" y="36" font-family="'Press Start 2P'" font-size="5" fill="#fcfcfc" text-anchor="middle">JFK</text>
       </svg>
 
       <div class="plane" id="planeE" style="display:none"></div>
       <div class="plane" id="planeK" style="display:none"></div>
 
-      <!-- inside: window frame, wall, carpet, chairs, table -->
-      <svg class="layer" viewBox="0 0 256 224" preserveAspectRatio="none" aria-hidden="true" style="z-index:2">
-        <path fill="#503000" fill-rule="evenodd" d="M0 0H256V224H0Z M12 8H244V116H12Z"/>
-        <g fill="#ac7c00">
-          <rect x="10" y="6" width="236" height="2"/><rect x="10" y="116" width="236" height="4"/>
-          <rect x="10" y="6" width="2" height="112"/><rect x="244" y="6" width="2" height="112"/>
-        </g>
-        <rect x="88" y="8" width="4" height="108" fill="#503000"/><rect x="164" y="8" width="4" height="108" fill="#503000"/>
-        <rect x="89" y="8" width="1" height="108" fill="#ac7c00"/><rect x="165" y="8" width="1" height="108" fill="#ac7c00"/>
-        <!-- wood paneling under the window -->
-        <rect x="0" y="120" width="256" height="20" fill="#881400"/>
-        <g fill="#503000"><rect x="0" y="120" width="256" height="1"/><rect x="42" y="120" width="1" height="20"/><rect x="85" y="120" width="1" height="20"/><rect x="128" y="120" width="1" height="20"/><rect x="171" y="120" width="1" height="20"/><rect x="214" y="120" width="1" height="20"/></g>
-        <!-- carpet -->
-        <rect x="0" y="140" width="256" height="84" fill="#0000bc"/>
-        <g fill="#f8b800"><rect x="12" y="148" width="2" height="2"/><rect x="40" y="160" width="2" height="2"/><rect x="68" y="148" width="2" height="2"/><rect x="96" y="160" width="2" height="2"/><rect x="124" y="148" width="2" height="2"/><rect x="152" y="160" width="2" height="2"/><rect x="180" y="148" width="2" height="2"/><rect x="208" y="160" width="2" height="2"/><rect x="236" y="148" width="2" height="2"/><rect x="26" y="174" width="2" height="2"/><rect x="82" y="174" width="2" height="2"/><rect x="138" y="174" width="2" height="2"/><rect x="194" y="174" width="2" height="2"/><rect x="250" y="174" width="2" height="2"/><rect x="12" y="188" width="2" height="2"/><rect x="68" y="188" width="2" height="2"/><rect x="124" y="188" width="2" height="2"/><rect x="180" y="188" width="2" height="2"/><rect x="236" y="188" width="2" height="2"/><rect x="40" y="202" width="2" height="2"/><rect x="96" y="202" width="2" height="2"/><rect x="152" y="202" width="2" height="2"/><rect x="208" y="202" width="2" height="2"/><rect x="26" y="216" width="2" height="2"/><rect x="82" y="216" width="2" height="2"/><rect x="138" y="216" width="2" height="2"/><rect x="194" y="216" width="2" height="2"/><rect x="250" y="216" width="2" height="2"/></g>
-        <!-- table + drinks -->
-        <rect x="112" y="152" width="32" height="4" fill="#ac7c00"/><rect x="126" y="156" width="4" height="18" fill="#503000"/><rect x="118" y="174" width="20" height="2" fill="#503000"/>
-        <rect x="116" y="144" width="6" height="2" fill="#fcfcfc"/><rect x="118" y="146" width="2" height="6" fill="#fcfcfc"/><rect x="117" y="145" width="4" height="1" fill="#b8f818"/>
-        <rect x="134" y="146" width="5" height="6" fill="#fcfcfc"/><rect x="139" y="147" width="2" height="3" fill="#fcfcfc"/><rect x="135" y="147" width="3" height="2" fill="#503000"/>
+      <!-- the lounge wall and picture window -->
+      <svg class="layer" viewBox="0 0 256 128" preserveAspectRatio="none" aria-hidden="true" style="z-index:2">
+        <path fill="#503000" fill-rule="evenodd" d="M0 0H256V128H0Z M8 4H248V86H8Z"/>
+        <g fill="#ac7c00"><rect x="6" y="2" width="244" height="2"/><rect x="6" y="86" width="244" height="3"/><rect x="6" y="2" width="2" height="86"/><rect x="248" y="2" width="2" height="86"/></g>
+        <rect x="86" y="4" width="4" height="82" fill="#503000"/><rect x="170" y="4" width="4" height="82" fill="#503000"/><rect x="87" y="4" width="1" height="82" fill="#ac7c00"/><rect x="171" y="4" width="1" height="82" fill="#ac7c00"/>
+        <rect x="0" y="89" width="256" height="39" fill="#881400"/>
       </svg>
 
-      <!-- each seated figure: chair behind, animated sprite, legs in front; mirrored so they face each other -->
-      <div class="guy" id="guyE"><img class="seat" src="./earl_seat_back.png" alt=""><div class="face" data-seat="E"></div><img class="seat" src="./earl_seat_front.png" alt=""></div>
-      <div class="guy" id="guyK"><img class="seat" src="./kessler_seat_back.png" alt=""><div class="face" data-seat="K"></div><img class="seat" src="./kessler_seat_front.png" alt=""></div>
-
-
-
+      <!-- one couch, like the episode: back behind them, rolled arms in front; the frame cuts everyone off at the waist -->
+      <img class="couch" src="./couch_back.png" alt="" style="z-index:3">
+      <div class="guy" id="guyE"><div class="face" data-seat="E"></div></div>
+      <div class="guy" id="guyK"><div class="face" data-seat="K"></div></div>
+      <img class="couch" src="./couch_front.png" alt="" style="z-index:5">
     </div>
 
     <div class="radar" id="radar">
@@ -296,6 +268,6 @@
       <a href="#" id="resetBank">RESET MONEY</a>
     </div>
   </div>
-  <script src="./game.js?v=seats2" type="module"></script>
+  <script src="./game.js?v=couch3" type="module"></script>
 </body>
 </html>
