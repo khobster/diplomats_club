@@ -269,9 +269,10 @@ function placePlane(s){
   else {
     const a = G.board.airport, pos = project(p);
     const dist = nm(pos[0], pos[1], a.lat, a.lon);
-    const sd = Math.max(G.race?.startDist?.[s] || f.distNm || 1, 1);
-    // across the picture window: far left is where it started, the runway threshold is at x=140
-    x = 40 + clamp(1 - dist/sd, 0, 1) * (140 - 40);
+    // one shared scale across the picture window: the farther plane starts at x=40, the runway threshold is x=140,
+    // so whoever is closer to the airport is visibly ahead
+    const far = Math.max(...["E","K"].map(k=> G.race?.startDist?.[k] || G.picks[k]?.distNm || 1), 1);
+    x = 140 - clamp(dist/far, 0, 1) * (140 - 40);
     y = 105 - Math.pow(clamp((p.agl ?? p.alt ?? 0)/40000, 0, 1), 0.6) * 90;
     pitch = (p.baroRate || 0) < -300 ? 8 : 0;
   }
@@ -575,12 +576,9 @@ const BETS = [25, 50, 100, 250, 500, 1000, 2500];
 const mins = (m)=> Number.isFinite(m) ? `${Math.max(1, Math.round(m))} MIN` : "? MIN";
 const miles = (n)=> Math.round(n * 1.15078);
 const me = ()=> mode === "solo" ? "K" : mySeat;
-function shortName(s){ return mode === "solo" ? (s === "E" ? "EARL" : "YOU") : (s === "E" ? "EARL" : "KESS"); }
-function seatName(s){
-  if (mode === "solo") return s === "E" ? "EARL" : "YOU";
-  return (s === "E" ? "EARL" : "KESSLER") + (s === mySeat ? " (YOU)" : "");
-}
-function possessive(s){ return seatName(s) === "YOU" ? "YOUR" : seatName(s).replace(" (YOU)","") + "'S"; }
+function shortName(s){ return isMine(s) ? "YOU" : (s === "E" ? "EARL" : "KESS"); }
+function seatName(s){ return isMine(s) ? "YOU" : (s === "E" ? "EARL" : "KESSLER"); }
+function possessive(s){ return isMine(s) ? "YOUR" : seatName(s) + "'S"; }
 function winAmount(s){ return s === G.odds?.fav ? G.bet : Math.round(G.bet * (G.odds?.mult || 1)); }
 
 function render(){
@@ -684,7 +682,7 @@ function renderMenu(){
         <span>${esc(G.picks[s].flight)}<br><span class="st" id="st${s}">…</span></span>
         <span id="eta${s}">…</span>`).join("")}
       </div>
-      <div class="row say-line">${me() ? `WIN <em>+${money(winAmount(me()))}</em> · LOSE <em>-${money(winAmount(opp(me())))}</em>` : `${money(G.bet)} ON IT`}</div>`;
+      <div class="row say-line"><span>${me() ? `WIN <em>+${money(winAmount(me()))}</em> · LOSE <em>-${money(winAmount(opp(me())))}</em>` : `${money(G.bet)} ON IT`}</span></div>`;
     return;
   }
 
