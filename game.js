@@ -190,7 +190,7 @@ function spriteTick(){
     const shown = Math.floor((now - talking.start) / 28);
     if (!box.classList.contains("show") || box.dataset.seat !== talking.seat){
       box.className = "dialog show " + talking.seat; box.dataset.seat = talking.seat;
-      $("dlgName").textContent = talking.seat === "E" ? "EARL" : "KESSLER";
+      $("dlgName").textContent = nameOf(talking.seat);
     }
     $("dlgText").textContent = talking.text.slice(0, shown);
   } else if (box.classList.contains("show")){
@@ -575,158 +575,155 @@ function earlThink(){
   }
 }
 
-/* =================== race view: green ATC radar scope =================== */
-// Drawn at half resolution and scaled up, so every scope pixel is a chunky 2x2 block.
-const PIX = 2;
-const SWEEP_MS = 4000;
+/* =================== race view: live satellite map =================== */
+// Real imagery, real headings. The camera keeps pushing in on the leader until you can watch it hit the runway.
 let traffic = { list:[], at:0 };
-const SC = { map:null, ctx:null, w:0, h:0, raf:0, last:0, angle:0, rangeNm:0, painted:{}, trails:{ E:[], K:[] }, raceAt:0 };
-const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/";
+const SC = { map:null, raf:0, last:0, camAt:0, flying:false, raceAt:0, planes:{}, trails:{}, trailKeys:{}, others:{}, otherAt:0 };
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/";
+const PLANE_PATH = "M16 1.5c1.3 0 2.1 1.5 2.1 3.2v7.6l11.4 6.4v3.2L18.1 18.6v6.6l3.2 2.6v2.3L16 28.7l-5.3 1.4v-2.3l3.2-2.6v-6.6L2.5 21.9v-3.2l11.4-6.4V4.7c0-1.7.8-3.2 2.1-3.2z";
+const planeSVG2 = (color, stroke)=> `<svg viewBox="0 0 32 32"><path d="${PLANE_PATH}" fill="${color}" stroke="${stroke}" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
 
 function initScope(){
   if (SC.map) return;
   SC.map = L.map("scopeMap", { zoomControl:false, attributionControl:false, dragging:false, scrollWheelZoom:false,
-    doubleClickZoom:false, boxZoom:false, keyboard:false, touchZoom:false, zoomSnap:0.25, fadeAnimation:false });
-  L.tileLayer(ESRI + "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", { maxZoom:16 }).addTo(SC.map);
-  SC.ctx = $("scopeCanvas").getContext("2d");
-  new ResizeObserver(()=> { if (SC.raf) sizeScope(); }).observe($("scope"));
+    doubleClickZoom:false, boxZoom:false, keyboard:false, touchZoom:false, zoomSnap:0, fadeAnimation:true });
+  L.tileLayer(ESRI + "World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom:18, maxNativeZoom:17 }).addTo(SC.map);
+  L.tileLayer(ESRI + "Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}", { maxZoom:18, maxNativeZoom:13, opacity:.85 }).addTo(SC.map);
+  SC.map.on("movestart", ()=> SC.flying = true).on("moveend", ()=> SC.flying = false);
+  new ResizeObserver(()=> SC.map.invalidateSize()).observe($("scope"));
 }
-function sizeScope(){
-  const el = $("scope"), W = el.clientWidth, H = el.clientHeight;
-  if (!W || !H) return;
-  SC.w = Math.ceil(W / PIX); SC.h = Math.ceil(H / PIX);
-  $("scopeMapWrap").style.transform = `scale(${PIX})`;
-  $("scopeMap").style.width = SC.w + "px"; $("scopeMap").style.height = SC.h + "px";
-  const c = $("scopeCanvas"); c.width = SC.w; c.height = SC.h;
-  SC.map.invalidateSize();
-  SC.rangeNm = 0; fitScope();
+function planeMarker(s){
+  const icon = L.divIcon({ className:"pmark", iconSize:[0,0],
+    html:`<div class="pl">${planeSVG2(SEAT_COLOR[s], "#000")}</div><div class="ptag ${s}"></div>` });
+  return L.marker([0,0], { icon, interactive:false, zIndexOffset:1000 }).addTo(SC.map);
 }
-/* Range steps like a real scope, and it only zooms in: the push-in is part of the drama */
-function fitScope(){
-  const a = G.board?.airport; if (!a || !SC.map || !SC.w) return;
-  const far = Math.max(6, ...["E","K"].map(s=>{
-    const p = live[s] || G.picks[s];
-    return p && !p.landed && G.result?.winner !== s ? nm(p.lat, p.lon, a.lat, a.lon) : 0;
-  }));
-  const range = [10, 20, 40, 60, 100, 150, 250].find(r=> r >= far * 1.12) || 250;
-  if (range === SC.rangeNm) return;
-  SC.rangeNm = range;
-  const dLat = range/60, dLon = range/(60*Math.cos(toRad(a.lat)));
-  SC.map.fitBounds([[a.lat-dLat, a.lon-dLon], [a.lat+dLat, a.lon+dLon]], { animate:false, padding:[2,2] });
+function resetScope(){
+  for (const m of Object.values(SC.planes)) m.remove();
+  for (const t of Object.values(SC.trails)) t.remove();
+  for (const m of Object.values(SC.others)) m.remove();
+  SC.planes = {}; SC.trails = {}; SC.trailKeys = {}; SC.others = {}; SC.otherAt = 0;
+  for (const s of ["E","K"]){
+    SC.planes[s] = planeMarker(s);
+    SC.trails[s] = L.polyline([], { color:SEAT_COLOR[s], weight:3, opacity:.85, dashArray:"2 7", lineCap:"round" }).addTo(SC.map);
+  }
+  const a = G.board.airport;
+  if (SC.apt) SC.apt.remove();
+  SC.apt = L.marker([a.lat, a.lon], { interactive:false, icon:L.divIcon({ className:"aptmark", iconSize:[0,0], html:`<span>${esc(a.iata)}</span>` }) }).addTo(SC.map);
 }
 function startScope(){
   initScope();
-  if (SC.raceAt !== G.race?.startedAt){ SC.raceAt = G.race?.startedAt; SC.painted = {}; SC.trails = { E:[], K:[] }; SC.rangeNm = 0; }
-  if (!SC.raf){ SC.raf = requestAnimationFrame(scopeLoop); sizeScope(); }
+  if (!SC.map._loaded) SC.map.setView([G.board.airport.lat, G.board.airport.lon], 9, { animate:false });
+  if (SC.raceAt !== G.race?.startedAt){ SC.raceAt = G.race?.startedAt; resetScope(); moveCamera(true); }
+  if (!SC.raf){ SC.raf = requestAnimationFrame(scopeLoop); setTimeout(()=>{ SC.map.invalidateSize(); moveCamera(true); }, 0); }
   const a = G.board.airport;
-  $("rApt").textContent = `${a.iata} APPROACH`;
+  $("rApt").textContent = `${a.iata} ARRIVALS`;
   $("rNum").textContent = String(G.round || 1).padStart(2, "0");
-  for (const s of ["E","K"]){ $("rn"+s).textContent = shortName(s) === "YOU" ? `YOU` : (s === "E" ? "EARL" : "KESSLER"); $("rfl"+s).textContent = G.picks[s].flight; }
+  for (const s of ["E","K"]){ $("rn"+s).textContent = mode === "solo" ? seatName(s) : nameOf(s); $("rfl"+s).textContent = G.picks[s].flight; }
 }
 function stopScope(){
   if (SC.raf){ cancelAnimationFrame(SC.raf); SC.raf = 0; }
 }
+/* where each racer is right now (dead-reckoned between 10s fixes) */
+function racerPos(s){
+  const a = G.board.airport, f = G.picks[s]; if (!f) return null;
+  const p = live[s] || { ...f, at: SC.raceAt || Date.now(), agl: f.alt };
+  const landed = G.result?.winner === s || !!p.landed;
+  const pos = landed ? (live[s] ? [p.lat, p.lon] : [a.lat, a.lon]) : project(p);
+  return { p, pos, landed, dist: nm(pos[0], pos[1], a.lat, a.lon) };
+}
+function moveCamera(snap){
+  const m = SC.map, a = G.board?.airport; if (!m || !a || !m.getSize().x) return;
+  const R = { E:racerPos("E"), K:racerPos("K") };
+  let center, zoom;
+  if (G.result && R[G.result.winner]){
+    center = R[G.result.winner].pos; zoom = 15.5;            // parked on the runway
+  } else {
+    const act = ["E","K"].filter(s=> R[s] && !R[s].landed).sort((x,y)=> R[x].dist - R[y].dist);
+    const pts = [[a.lat, a.lon]];
+    // once the leader is inside 12 miles, the camera rides with it down final
+    if (act[0] && R[act[0]].dist < 12) pts.push(R[act[0]].pos); else act.forEach(s=> pts.push(R[s].pos));
+    const b = L.latLngBounds(pts).pad(.18);
+    zoom = Math.min(15.5, Math.floor(m.getBoundsZoom(b, false, L.point(50, 70)) * 4) / 4);
+    center = b.getCenter();
+  }
+  if (snap){ m.setView(center, zoom, { animate:false }); return; }
+  if (SC.flying) return;
+  if (Math.abs(zoom - m.getZoom()) >= .25) m.flyTo(center, zoom, { duration:1.6, easeLinearity:.5 });
+  else if (m.latLngToContainerPoint(center).distanceTo(m.getSize().divideBy(2)) > 20) m.panTo(center, { animate:true, duration:1.2 });
+}
+function fitScope(){ moveCamera(false); }
 function scopeLoop(t){
   SC.raf = requestAnimationFrame(scopeLoop);
   if (t - SC.last < 33) return;
   SC.last = t;
-  // race clock, Punch-Out style
   const end = G.result?.at || Date.now(), ms = Math.max(0, end - (G.race?.startedAt || end));
   $("rClock").textContent = `${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,"0")}.${String(Math.floor(ms/10)%100).padStart(2,"0")}`;
   drawScope();
+  if (t - SC.camAt > 2000){ SC.camAt = t; moveCamera(false); }
 }
 function drawScope(){
-  const ctx = SC.ctx, a = G.board?.airport; if (!ctx || !a || !SC.w) return;
-  const now = Date.now(), W = SC.w, H = SC.h;
-  ctx.clearRect(0, 0, W, H);
-  const c = SC.map.latLngToContainerPoint([a.lat, a.lon]);
-  const pxNm = c.y - SC.map.latLngToContainerPoint([a.lat + 1/60, a.lon]).y;
-  ctx.font = "6px 'Press Start 2P'";
-  ctx.textBaseline = "alphabetic";
-
-  // range rings
-  const step = SC.rangeNm <= 20 ? 5 : SC.rangeNm <= 60 ? 10 : SC.rangeNm <= 150 ? 25 : 50;
-  ctx.strokeStyle = "#00a800"; ctx.fillStyle = "#00a800"; ctx.lineWidth = 1;
-  for (let r = step; r * pxNm < Math.hypot(W, H); r += step){
-    ctx.globalAlpha = .5; ctx.beginPath(); ctx.arc(c.x, c.y, r*pxNm, 0, Math.PI*2); ctx.stroke();
-    ctx.globalAlpha = .8; ctx.fillText(String(r), Math.round(c.x + 2), Math.round(c.y - r*pxNm - 2));
-  }
-
-  // the sweep, with a phosphor afterglow behind it
-  const ang = (now % SWEEP_MS) / SWEEP_MS * Math.PI * 2;      // 0 = north, clockwise
-  const R = Math.hypot(W, H);
-  for (let i = 0; i < 20; i++){
-    ctx.globalAlpha = 0.2 * (1 - i/20); ctx.fillStyle = "#58d854";
-    ctx.beginPath(); ctx.moveTo(c.x, c.y);
-    ctx.arc(c.x, c.y, R, ang - (i+1)*0.035 - Math.PI/2, ang - i*0.035 - Math.PI/2); ctx.closePath(); ctx.fill();
-  }
-  ctx.globalAlpha = 1; ctx.strokeStyle = "#58d854";
-  ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(c.x + R*Math.sin(ang), c.y - R*Math.cos(ang)); ctx.stroke();
-
-  // a target only moves on the scope when the sweep passes over it, like the real thing
-  const prev = SC.angle; SC.angle = ang;
-  const crossed = (lat, lon)=>{
-    const b = toRad(bearing(a.lat, a.lon, lat, lon));
-    return prev <= ang ? (b > prev && b <= ang) : (b > prev || b <= ang);
-  };
-  const dot = (ll, size, color, alpha)=>{
-    const q = SC.map.latLngToContainerPoint(ll);
-    ctx.globalAlpha = alpha; ctx.fillStyle = color;
-    ctx.fillRect(Math.round(q.x - size/2), Math.round(q.y - size/2), size, size);
-    return q;
-  };
-
-  for (const tr of traffic.list){
-    const pos = project({ ...tr, at: traffic.at });
-    let P = SC.painted[tr.hex];
-    if (!P || crossed(pos[0], pos[1])) P = SC.painted[tr.hex] = { ll:pos, at:now };
-    dot(P.ll, 2, "#58d854", clamp(1 - (now - P.at)/SWEEP_MS * 0.8, 0.25, 1));
-  }
-
+  const m = SC.map, a = G.board?.airport; if (!m || !a || !SC.planes.E) return;
+  const now = Date.now(), size = m.getSize();
   for (const s of ["E","K"]){
-    const f = G.picks[s]; if (!f) continue;
-    const p = live[s] || { ...f, at: now };
-    const landed = G.result?.winner === s || p.landed;
-    const pos = G.result?.winner === s ? [a.lat, a.lon] : landed ? [p.lat, p.lon] : project(p);
-    let P = SC.painted["#"+s];
-    if (!P || landed || crossed(pos[0], pos[1])){
-      if (P && !landed){ SC.trails[s].push(P.ll); if (SC.trails[s].length > 10) SC.trails[s].shift(); }
-      P = SC.painted["#"+s] = { ll:pos, at:now };
+    const R = racerPos(s), mk = SC.planes[s]; if (!R) continue;
+    mk.setLatLng(R.pos);
+    const el = mk.getElement(); if (!el) continue;
+    const agl = R.landed ? 0 : Math.max(0, R.p.agl ?? R.p.alt ?? 0);
+    // the shadow drops away from the plane with altitude and tucks under it on the ground
+    const sh = R.landed ? 1 : clamp(agl / 1200, 1.5, 14);
+    const pl = el.querySelector(".pl");
+    pl.style.transform = `translate(-50%,-50%) rotate(${Math.round(R.p.track || 0)}deg)`;
+    pl.style.filter = `drop-shadow(${sh}px ${sh}px ${1 + sh/4}px rgba(0,0,0,.55))`;
+    const tag = el.querySelector(".ptag");
+    const won = G.result?.winner === s;
+    const line2 = R.landed ? (won ? "WINNER! ON THE GROUND" : "ON THE GROUND")
+      : `${(Math.round(agl/100)*100).toLocaleString()} FT · ${Math.round(R.p.gs || 0)} KT`;
+    const html = `${shortName(s)} ${esc(G.picks[s].flight)}<br><b>${line2}</b>`;
+    if (tag.innerHTML !== html) tag.innerHTML = html;
+    tag.classList.toggle("blink", R.landed && won);
+    // the trail is real fixes only
+    if (live[s] && SC.trailKeys[s] !== live[s].at && !R.landed){ SC.trailKeys[s] = live[s].at; SC.trails[s].addLatLng([live[s].lat, live[s].lon]); }
+    // when the camera is riding the leader, point at the plane that's off screen
+    const q = m.latLngToContainerPoint(R.pos), edge = $("edge"+s);
+    const off = q.x < 0 || q.y < 0 || q.x > size.x || q.y > size.y;
+    edge.hidden = !off || R.landed;
+    if (off && !R.landed){
+      const ang = Math.atan2(q.y - size.y/2, q.x - size.x/2);
+      edge.style.left = clamp(q.x, 60, size.x - 60) + "px";
+      edge.style.top = clamp(q.y, 18, size.y - 18) + "px";
+      edge.innerHTML = `<i style="transform:rotate(${ang}rad)">➤</i>${shortName(s)} ${miles(R.dist)} MI`;
     }
-    const color = SEAT_COLOR[s];
-    SC.trails[s].forEach((ll, i)=> dot(ll, 2, color, .2 + .5*(i/SC.trails[s].length)));
-    const q = dot(P.ll, 4, color, landed ? 1 : clamp(1 - (now - P.at)/SWEEP_MS * 0.5, 0.5, 1));
-    // ATC data block: callsign, then altitude in hundreds of feet and ground speed
-    // tag points away from the field so it never covers the airport
-    const vx = q.x - c.x, vy = q.y - c.y, far = Math.hypot(vx, vy) > 6;
-    let right = far ? vx >= 0 : s === "K", up = far ? vy <= 0 : true;
-    const tw = ctx.measureText(`${shortName(s)} ${f.flight}`).width;
-    if (right && q.x + 12 + tw > W - 2) right = false; else if (!right && q.x - 12 - tw < 2) right = true;
-    if (up && q.y - 28 < 2) up = false; else if (!up && q.y + 22 > H - 2) up = true;
-    const dx = right ? 12 : -12, dy = up ? -10 : 18;
-    ctx.globalAlpha = 1; ctx.strokeStyle = color; ctx.fillStyle = color;
-    ctx.beginPath(); ctx.moveTo(Math.round(q.x), Math.round(q.y)); ctx.lineTo(Math.round(q.x + dx), Math.round(q.y + dy)); ctx.stroke();
-    ctx.textAlign = right ? "left" : "right";
-    const alt = String(Math.round(Math.max(0, p.agl ?? p.alt ?? 0) / 100)).padStart(3, "0");
-    ctx.fillText(`${shortName(s)} ${f.flight}`, Math.round(q.x + dx), Math.round(q.y + dy - 8));
-    ctx.fillText(landed ? (Math.floor(now/400) % 2 ? "LANDED" : "") : `${alt} ${Math.round(p.gs || 0)}`, Math.round(q.x + dx), Math.round(q.y + dy));
-    ctx.textAlign = "left";
   }
-
-  // the field
-  ctx.globalAlpha = 1; ctx.strokeStyle = "#fcfcfc"; ctx.fillStyle = "#fcfcfc";
-  ctx.strokeRect(Math.round(c.x) - 3.5, Math.round(c.y) - 3.5, 7, 7);
-  ctx.fillText(a.iata, Math.round(c.x + 7), Math.round(c.y + 12));
+  // everything else in the sky, refreshed once a second
+  if (now - SC.otherAt > 1000){
+    SC.otherAt = now;
+    const seen = new Set();
+    for (const tr of traffic.list){
+      seen.add(tr.hex);
+      const pos = project({ ...tr, at: traffic.at });
+      let mk = SC.others[tr.hex];
+      if (!mk) mk = SC.others[tr.hex] = L.marker(pos, { interactive:false,
+        icon:L.divIcon({ className:"omark", iconSize:[0,0], html:`<div class="pl">${planeSVG2("#fcfcfc", "#000")}</div>` }) }).addTo(m);
+      mk.setLatLng(pos);
+      const pl = mk.getElement()?.querySelector(".pl");
+      if (pl) pl.style.transform = `translate(-50%,-50%) rotate(${Math.round(tr.track || 0)}deg)`;
+    }
+    for (const h of Object.keys(SC.others)) if (!seen.has(h)){ SC.others[h].remove(); delete SC.others[h]; }
+  }
 }
-const SHORT_PHASE = { "HOLDING / VECTORS":"HOLDING", "FINAL APPROACH":"FINAL", "ACQUIRING":"ON RADAR…" };
+const SHORT_PHASE = { "HOLDING / VECTORS":"HOLDING", "FINAL APPROACH":"FINAL", "ACQUIRING":"FINDING IT…" };
 
 /* =================== rendering =================== */
 const BETS = [25, 50, 100, 250, 500, 1000, 2500];
 const mins = (m)=> Number.isFinite(m) ? `${Math.max(1, Math.round(m))} MIN` : "? MIN";
 const miles = (n)=> Math.round(n * 1.15078);
 const me = ()=> mode === "solo" ? "K" : mySeat;
-function shortName(s){ return isMine(s) ? "YOU" : (s === "E" ? "EARL" : "KESS"); }
-function seatName(s){ return isMine(s) ? "YOU" : (s === "E" ? "EARL" : "KESSLER"); }
+// In a room each player can put their real name on their seat
+const DEFAULT_NAME = { E:"EARL", K:"KESSLER" };
+function nameOf(s){ return (mode === "room" && G.names?.[s]) || DEFAULT_NAME[s]; }
+function cleanName(v){ return String(v || "").toUpperCase().replace(/[^A-Z0-9 .'-]/g, "").trim().slice(0, 10); }
+function shortName(s){ return mode === "room" ? nameOf(s) : (isMine(s) ? "YOU" : "EARL"); }
+function seatName(s){ return isMine(s) ? "YOU" : nameOf(s); }
 function possessive(s){ return isMine(s) ? "YOUR" : seatName(s) + "'S"; }
 function winAmount(s){ return s === G.odds?.fav ? G.bet : Math.round(G.bet * (G.odds?.mult || 1)); }
 
@@ -736,8 +733,8 @@ function render(){
   const canSwitch = (G.phase === "picking" && !G.picks.E && !G.picks.K) || G.phase === "done" || G.phase === "over";
   sel.disabled = !canSwitch || (mode === "room" && !mySeat);
   $("aptLabel").textContent = G.board?.airport?.iata || G.airport;
-  $("hudNameE").textContent = seatName("E");
-  $("hudNameK").textContent = seatName("K");
+  $("hudNameE").textContent = mode === "room" ? nameOf("E") : seatName("E");
+  $("hudNameK").textContent = mode === "room" ? nameOf("K") : seatName("K");
   $("bankE").textContent = money(G.bank.E);
   $("bankK").textContent = money(G.bank.K);
 
@@ -958,15 +955,41 @@ async function joinRoom(id, hint, creating=false){
     G = { ...freshState("room"), ...d };
     if (G.race?.startedAt !== prevStart){ live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 }; hidePlanes(); }
     if (first){ lastResultAt = G.result?.at || 0; }  // don't replay an old celebration on join
-    if (d.say && d.say.ts > lastSayTs){ if (!first) say(d.say.seat, d.say.text); lastSayTs = d.say.ts; }
+    if (d.say && d.say.ts > lastSayTs){
+      if (!first){ say(d.say.seat, d.say.text); if (d.say.chat) logChat(d.say.seat, d.say.text); }
+      lastSayTs = d.say.ts;
+    }
     const both = room.seats.E && room.seats.K;
-    $("roomText").textContent = mySeat ? `ROOM ${id}: YOU ARE ${CAST[mySeat].name.toUpperCase()}. ${both ? "YOUR FRIEND IS HERE." : "WAITING FOR YOUR FRIEND…"}` : `ROOM ${id}: BOTH SEATS TAKEN, YOU'RE WATCHING.`;
+    $("roomText").textContent = mySeat ? `ROOM ${id}. ${both ? "YOUR FRIEND IS HERE." : "WAITING FOR YOUR FRIEND…"}` : `ROOM ${id}: BOTH SEATS TAKEN, YOU'RE WATCHING.`;
+    $("roomChat").hidden = !mySeat;
+    const ni = $("myName");
+    if (mySeat && document.activeElement !== ni) ni.value = nameOf(mySeat);
     render();
     // first visitor with an empty room deals the first board
     if (first && mySeat === G.turn && (!G.board || G.phase === "loading")) newRound({ auto:true, airport:G.airport });
     if (first && creating){ say("E", "A friend, huh? Fine. Sit down, both of you."); }
     first = false;
   }, (err)=>{ console.error("[DL] snapshot", err); toast("Lost the room connection. Reload to rejoin."); });
+}
+function sendChat(e){
+  e.preventDefault();
+  const inp = $("chatIn"), text = inp.value.trim().slice(0, 90);
+  if (!text || !room || !mySeat) return;
+  inp.value = "";
+  commit({ say:{ seat:mySeat, text, ts:Date.now(), chat:true } });
+}
+function saveName(){
+  if (!room || !mySeat) return;
+  const v = cleanName($("myName").value) || DEFAULT_NAME[mySeat];
+  $("myName").value = v;
+  if (v !== nameOf(mySeat)) commit({ [`names.${mySeat}`]: v });
+}
+function logChat(seat, text){
+  const log = $("chatLog"), row = document.createElement("div");
+  row.className = "c" + seat;
+  row.innerHTML = `<b>${esc(nameOf(seat))}</b> ${esc(text.toUpperCase())}`;
+  log.append(row);
+  while (log.children.length > 4) log.firstChild.remove();
 }
 function roomFailed(msg){
   toast(msg, 4500);
@@ -985,6 +1008,19 @@ function leaveRoom(){
   room = null; mode = "solo"; mySeat = "K";
   const u = new URL(location.href); u.search = ""; history.replaceState(null, "", u);
   location.reload();
+}
+
+/* =================== desktop scale =================== */
+// Same box on every screen; on a desktop it just gets bigger, as big as fits the window
+function fitDesktop(){
+  const w = document.querySelector(".wrap");
+  w.style.zoom = 1;
+  if (innerWidth < 900) return;
+  const st = $("stage").getBoundingClientRect();
+  const top = st.top + scrollY;
+  const z = clamp(Math.min((innerWidth * .94) / w.offsetWidth, (innerHeight - 12) / (top + st.height)), 1, 1.7);
+  w.style.zoom = z.toFixed(3);
+  if (SC.map) setTimeout(()=> SC.map.invalidateSize(), 0);
 }
 
 /* =================== boot =================== */
@@ -1012,6 +1048,10 @@ function bootSolo(){
   $("friendBtn").addEventListener("click", createRoom);
   $("copyInvite").addEventListener("click", copyInvite);
   $("leaveRoom").addEventListener("click", leaveRoom);
+  $("chatForm").addEventListener("submit", sendChat);
+  $("myName").addEventListener("change", saveName);
+  $("myName").addEventListener("keydown", (e)=>{ if (e.key === "Enter"){ e.preventDefault(); $("myName").blur(); } });
+  fitDesktop(); addEventListener("resize", fitDesktop);
   $("resetBank").addEventListener("click", (e)=>{
     e.preventDefault();
     if (G.phase === "racing") return toast("Not mid-race. Let the planes land.");

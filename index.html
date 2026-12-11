@@ -110,17 +110,36 @@
     .rled small{font-size:6px; color:var(--gray)}
     .rled b{font-size:13px}
     .rph{font-size:7px; color:var(--phos); margin-top:auto}
-    .scope{position:relative; overflow:hidden; background:var(--black); min-height:0}
-    .scope-map{position:absolute; top:0; left:0; transform-origin:0 0}
-    .scope-map .leaflet-container{background:#000}
-    .scope-map .leaflet-tile{image-rendering:pixelated}
-    .scope-map .leaflet-tile-pane{filter:grayscale(1) contrast(2.2) brightness(1.4) sepia(1) hue-rotate(65deg) saturate(6); opacity:.42}
-    .scope-map .leaflet-control-attribution{display:none}
-    #scopeCanvas{position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated}
-    .scanlines{position:absolute; inset:0; pointer-events:none; background:repeating-linear-gradient(0deg, rgba(0,0,0,.28) 0 1px, transparent 1px 3px); box-shadow:inset 0 0 50px rgba(0,0,0,.95)}
-    .credit{position:absolute; right:4px; bottom:2px; font-size:6px; color:#005800; z-index:2}
+    .scope{position:relative; overflow:hidden; background:#0a1a10; min-height:0}
+    #scopeMap{position:absolute; inset:0; background:#0a1a10}
+    .scope .leaflet-container{font:inherit; font-size:8px}
+    .scope .leaflet-control-attribution{display:none}
+    .pmark .pl{position:absolute; width:34px; height:34px; left:0; top:0}
+    .pmark .pl svg, .omark .pl svg{width:100%; height:100%; display:block}
+    .omark .pl{position:absolute; width:15px; height:15px; opacity:.7; filter:drop-shadow(1px 1px 1px rgba(0,0,0,.6))}
+    .ptag{position:absolute; left:20px; top:-34px; white-space:nowrap; font-size:7px; line-height:1.6; color:var(--black); padding:3px 5px; border:2px solid var(--black)}
+    .ptag b{font-weight:normal}
+    .ptag.E{background:var(--earl)} .ptag.K{background:var(--kess); color:var(--white)}
+    .ptag.blink{animation:blink .6s steps(2) infinite}
+    .aptmark span{position:absolute; transform:translate(-50%,-50%); font-size:9px; color:var(--white); background:rgba(0,0,0,.7); padding:3px 5px; border:2px solid var(--white); white-space:nowrap}
+    .edge{position:absolute; z-index:500; transform:translate(-50%,-50%); font-size:7px; padding:3px 5px; color:var(--black); white-space:nowrap; pointer-events:none}
+    .edge i{display:inline-block; font-style:normal; margin-right:5px; font-size:9px}
+    #edgeE{background:var(--earl)} #edgeK{background:var(--kess); color:var(--white)}
+    .credit{position:absolute; right:4px; bottom:2px; font-size:6px; color:rgba(255,255,255,.6); z-index:500}
     .stage.racing .dialog{left:23%; right:23%; min-height:0}
     .stage.racing .banner{top:30%}
+
+    .chat{flex-basis:100%; display:flex; flex-direction:column; gap:6px}
+    .chat[hidden]{display:none}
+    .chat input{font:inherit; font-size:9px; background:var(--black); color:var(--white); border:3px solid var(--white); padding:7px 8px; text-transform:uppercase; outline:none}
+    .chat input:focus{border-color:var(--gold)}
+    .chat .nm{display:flex; align-items:center; gap:8px; color:var(--white)}
+    .chat .nm input{width:12ch}
+    #chatForm{display:flex; gap:8px}
+    #chatForm input{flex:1; min-width:0}
+    .chatlog{font-size:8px; line-height:1.9; color:var(--white)}
+    .chatlog:empty{display:none}
+    .chatlog .cE b{color:var(--earl)} .chatlog .cK b{color:var(--kess)}
 
     @media (max-width:520px){
       .stage.racing .radar{aspect-ratio:auto}
@@ -226,7 +245,7 @@
     <div class="radar" id="radar">
       <div class="rstrip">
         <span>RACE <i class="led" id="rNum">01</i></span>
-        <span class="apt" id="rApt">JFK APPROACH</span>
+        <span class="apt" id="rApt">JFK ARRIVALS</span>
         <span>TIME <i class="led" id="rClock">0:00.00</i></span>
       </div>
       <div class="rbody">
@@ -241,10 +260,10 @@
           <div class="rph" id="rphE"></div>
         </div>
         <div class="scope" id="scope">
-          <div class="scope-map" id="scopeMapWrap"><div id="scopeMap"></div></div>
-          <canvas id="scopeCanvas"></canvas>
-          <div class="scanlines"></div>
-          <span class="credit">MAP ESRI</span>
+          <div id="scopeMap"></div>
+          <div class="edge" id="edgeE" hidden></div>
+          <div class="edge" id="edgeK" hidden></div>
+          <span class="credit">IMAGERY ESRI, MAXAR</span>
         </div>
         <div class="rpanel K" id="rpK">
           <div class="rtag"><span>LEADING</span></div>
@@ -267,6 +286,11 @@
       <span id="roomText"></span>
       <button class="nes" id="copyInvite">COPY INVITE</button>
       <button class="nes" id="leaveRoom">1 PLAYER</button>
+      <div class="chat" id="roomChat" hidden>
+        <label class="nm">YOUR NAME <input id="myName" maxlength="10" autocomplete="off" spellcheck="false"></label>
+        <div class="chatlog" id="chatLog"></div>
+        <form id="chatForm"><input id="chatIn" maxlength="90" placeholder="TALK TO YOUR FRIEND" autocomplete="off"><button class="nes">SAY</button></form>
+      </div>
     </div>
 
     <div class="menu" id="menu"><h2>LOADING…</h2></div>
