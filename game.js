@@ -1,1707 +1,933 @@
-/* Diplomat's Lounge — 100% live flights, continuity-preserving tracking */
+/* Diplomat's Lounge v2: bet on which REAL flight lands first.
+ *
+ * Seats: E = Earl (the Texan, hat), K = Kessler.
+ * Solo: you are Kessler vs Earl (computer). Rooms: two people over Firestore.
+ * Data: our free Cloudflare Worker (worker/) wraps adsb.lol + adsbdb.
+ */
 
-const LIVE_PROXY = "https://qw5l10c7a4.execute-api.us-east-1.amazonaws.com/flights";
+const API = "https://diplomats-lounge-api.kevin-murawinski.workers.dev";
 
-/* =================== Multiplayer (Firestore) =================== */
-let db = null, roomId = null, seat = "Solo";
-let roomRef = null, unsubRoom = null;
+const AIRPORTS = [
+  ["JFK","New York JFK"],["LGA","New York LaGuardia"],["EWR","Newark"],["ATL","Atlanta"],
+  ["ORD","Chicago O'Hare"],["DFW","Dallas/Fort Worth"],["DEN","Denver"],["LAX","Los Angeles"],
+  ["CLT","Charlotte"],["LAS","Las Vegas"],["MCO","Orlando"],["MIA","Miami"],["SEA","Seattle"],
+  ["PHX","Phoenix"],["SFO","San Francisco"],["IAH","Houston"],["BOS","Boston"],["MSP","Minneapolis"],
+  ["DTW","Detroit"],["PHL","Philadelphia"],["SLC","Salt Lake City"],["BWI","Baltimore"],
+  ["DCA","Washington National"],["IAD","Washington Dulles"],["SAN","San Diego"],["MDW","Chicago Midway"],
+  ["BNA","Nashville"],["AUS","Austin"],["TPA","Tampa"],["FLL","Fort Lauderdale"],["CHS","Charleston"],
+];
+const BUSY = ["JFK","ATL","ORD","DFW","LAX","DEN","CLT","LAS","EWR","MCO","SEA","SFO","MIA"];
 
-/* -------- DOM helpers -------- */
-function byId(id){ return document.getElementById(id); }
-const setLog = (t)=> byId("log").textContent = t;
-function toast(t){ setLog(t); }
+const CHIPS = [25, 50, 100, 250, 500];
+const SOLO_START = { E: 2500, K: 1000 };   // Earl has deep pockets
+const ROOM_START = { E: 1000, K: 1000 };
+const POLL_MS = 10_000;
+const LINE_REFRESH_MS = 40_000;
+const LOST_MS = 5 * 60_000;
+const RACE_TIMEOUT_MIN = 75;
 
-/* Buttons / header */
-const seatPill = byId("seatPill"), seatName = byId("seatName");
-const newRoomBtn = byId("newRoom"), copyBtn = byId("copyLink");
-
-/* Seat names */
-const N = { K: "Cajun", C: "Kessler" };
-const nameOf = (s) => N[s] || "Solo";
-function setSeatLabel(s){ seatName.textContent = nameOf(s); }
-
-/* ===== Error handling ===== */
-function showError(msg){
-  let b = document.querySelector(".error-banner");
-  if(!b){
-    b = document.createElement("div");
-    b.className = "error-banner";
-    document.body.appendChild(b);
-  }
-  b.textContent = msg;
-  setTimeout(() => b.remove(), 5000);
-}
-
-/* ===== Identity helpers (URL PID + safe fallbacks) ===== */
-function isValidPlayerId(x){
-  return typeof x === "string" && x.startsWith("player-") && x.length >= 18;
-}
-function getSeatHint(){
-  const u = new URL(location.href);
-  const s = (u.searchParams.get("seat") || "").toUpperCase();
-  return (s === "K" || s === "C") ? s : null;
-}
-function getPlayerId(){
-  // 1) URL param wins
-  try{
-    const u = new URL(location.href);
-    const fromUrl = u.searchParams.get("pid");
-    if (isValidPlayerId(fromUrl)) return fromUrl;
-
-    // 2) localStorage (best-effort; may fail on Safari iOS)
-    try{
-      const ls = localStorage.getItem("diplomatPlayerId");
-      if (isValidPlayerId(ls)) {
-        // also reflect in URL for Safari/session continuity
-        u.searchParams.set("pid", ls);
-        history.replaceState(null, "", u.toString());
-        return ls;
-      }
-    }catch(e){ /* ignore */ }
-
-    // 3) Generate a fresh one and stamp it into URL (and try to persist)
-    const pid = "player-" + Math.random().toString(36).slice(2,10) + Date.now().toString(36);
-    u.searchParams.set("pid", pid);
-    history.replaceState(null, "", u.toString());
-    try{ localStorage.setItem("diplomatPlayerId", pid); }catch(e){ /* ignore */ }
-    return pid;
-  }catch(e){
-    // Ultra fallback (never hits for real browsers)
-    return "player-" + Math.random().toString(36).slice(2,10) + Date.now().toString(36);
-  }
-}
-
-/* -------- Firebase init -------- */
-async function initFirebase(){
-  let attempts = 0;
-  while(!window.firebaseDb && attempts < 50) { await new Promise(r=>setTimeout(r,100)); attempts++; }
-  if(!window.firebaseDb){ console.error("[DL] Firebase not loaded"); disableRooms("Firebase failed to load"); return false; }
-  db = window.firebaseDb;
-
-  try{
-    const testDoc = window.firebaseDoc(db, "_probe", "test");
-    await window.firebaseSetDoc(testDoc, { timestamp: Date.now() });
-    return true;
-  }catch(e){
-    console.error("[DL] Firebase connection test failed:", e);
-    showError(e.code==='permission-denied' ? "Firestore rules blocked access." : "Firebase connection failed.");
-    disableRooms("Firebase connection blocked"); 
-    return false;
-  }
-}
-function disableRooms(reason){ newRoomBtn.disabled = true; copyBtn.disabled = true; console.warn("[DL] Rooms disabled:", reason); }
-
-/* -------- Rooms -------- */
-function randomCode(n=6){ 
-  const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; 
-  return Array.from({length:n},()=>a[Math.floor(Math.random()*a.length)]).join(''); 
-}
-function currentUrlWithRoom(id){ 
-  const u=new URL(location.href); 
-  u.searchParams.set("room", id); 
-  return u.toString(); 
-}
-function buildInviteUrl(id){
-  // Always copy a CLEAN link: room + seat=C, NO pid
-  const u = new URL(location.href);
-  u.searchParams.set("room", id);
-  u.searchParams.set("seat", "C"); // hint guest to take Kessler
-  u.searchParams.delete("pid");
-  return u.toString();
-}
-
-/* =================== Presence (readiness) =================== */
-const PRESENCE_BEAT_MS = 10 * 1000;
-const PRESENCE_TTL = 120 * 1000; // more forgiving than 45s
-let _presenceTimer = null;
-
-function isSeatStale(seats, presence, which, now = Date.now()){
-  const pid = seats?.[which];
-  if (!isValidPlayerId(pid)) return true;
-  const p = presence?.[which];
-  if (!p || p.pid !== pid) return true;
-  return (now - (p.last || 0)) > PRESENCE_TTL;
-}
-function startPresenceHeartbeat(){
-  stopPresenceHeartbeat();
-  if (!roomRef) return;
-  if (seat !== "K" && seat !== "C") return;
-  const beat = ()=>{
-    window.firebaseUpdateDoc(roomRef, {
-      [`presence.${seat}`]: { pid: getPlayerId(), last: Date.now() }
-    }).catch(()=>{});
-  };
-  beat();
-  _presenceTimer = setInterval(beat, PRESENCE_BEAT_MS);
-}
-function stopPresenceHeartbeat(){
-  if (_presenceTimer){ clearInterval(_presenceTimer); _presenceTimer = null; }
-}
-window.addEventListener('visibilitychange', ()=>{
-  if (!roomRef) return;
-  if (seat === "K" || seat === "C"){
-    window.firebaseUpdateDoc(roomRef, { [`presence.${seat}`]: { pid: getPlayerId(), last: Date.now() } }).catch(()=>{});
-    if (!document.hidden) startPresenceHeartbeat();
-  }
-});
-window.addEventListener('focus', ()=>{
-  if (!roomRef) return;
-  if (seat === "K" || seat === "C"){
-    window.firebaseUpdateDoc(roomRef, { [`presence.${seat}`]: { pid: getPlayerId(), last: Date.now() } }).catch(()=>{});
-  }
-});
-
-/* Compact "Ready" pill (won't crowd header) */
-function ensureReadyPill(){
-  let pill = byId('readyPill');
-  if (pill) return pill;
-  pill = document.createElement('div');
-  pill.id = 'readyPill';
-  pill.style.cssText = `
-    position: fixed; top: 10px; right: 12px; z-index: 901;
-    display: inline-flex; align-items: center; gap: 6px;
-    background: rgba(255,255,255,0.92); border-radius: 999px;
-    padding: 4px 10px; box-shadow: 0 2px 10px rgba(0,0,0,.12);
-    font: 600 12px/1.2 ui-sans-serif, system-ui, -apple-system;`;
-  pill.innerHTML = `
-    <span id="readyDot" style="width:8px;height:8px;border-radius:50%;background:#f59e0b;display:inline-block"></span>
-    <span id="readyText">Away</span>
-  `;
-  document.body.appendChild(pill);
-  return pill;
-}
-function updateReadyPill(seats, presence){
-  ensureReadyPill();
-  const dot = byId('readyDot'), txt = byId('readyText');
-  const now = Date.now();
-  const twoSeated = isValidPlayerId(seats?.K) && isValidPlayerId(seats?.C);
-  const freshK = !isSeatStale(seats, presence, 'K', now);
-  const freshC = !isSeatStale(seats, presence, 'C', now);
-  const bothReady = twoSeated && freshK && freshC;
-  if (dot) dot.style.background = bothReady ? '#16a34a' : '#f59e0b';
-  if (txt){
-    txt.textContent = bothReady ? 'Ready (2/2)' : twoSeated ? (freshK||freshC ? 'One away (1/2)' : 'Both away') : 'Waiting';
-    txt.title = bothReady ? 'Both players are ready' : 'Players not both ready';
-  }
-  return bothReady;
-}
-
-/* =================== Chat (minimize + unread) =================== */
-let _chat = {
-  box: null, log: null, input: null, sendBtn: null, head: null,
-  minBtn: null, mini: null, unread: 0, everUnlocked: false, minimized: false,
-  lastReadTs: 0
-};
-function chatStorageKey(){ return `dl.chat.lastread.${roomId}.${getPlayerId()}`; }
-function ensureChatUI(){
-  if (_chat.box) return _chat;
-
-  const box = document.createElement('div');
-  box.id = 'chatBox';
-  box.style.cssText = `
-    position: fixed; right: 14px; bottom: 14px; z-index: 900;
-    width: 300px; max-height: 50vh; display: none; flex-direction: column;
-    background: rgba(255,255,255,0.97); border-radius: 12px; box-shadow: 0 10px 24px rgba(0,0,0,.18);`;
-
-  const head = document.createElement('div');
-  head.style.cssText = `display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #e5e7eb;`;
-  head.innerHTML = `<div style="font-weight:800;font-size:12px;display:flex;align-items:center;gap:6px">💬 Chat <span id="chatStatus" style="font-weight:700;font-size:11px;color:#9ca3af">(waiting)</span></div>`;
-  const minBtn = document.createElement('button');
-  minBtn.textContent = '–';
-  minBtn.title = 'Minimize';
-  minBtn.style.cssText = `border:0;background:transparent;font-weight:900;font-size:16px;cursor:pointer;line-height:1;padding:2px 6px;border-radius:8px;`;
-  head.appendChild(minBtn);
-
-  const log = document.createElement('div');
-  log.id = 'chatLog';
-  log.style.cssText = `overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-height:120px;`;
-
-  const row = document.createElement('div');
-  row.style.cssText = `display:flex;gap:6px;padding:8px;`;
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.placeholder = 'Type a message…';
-  input.style.cssText = `flex:1;border:1px solid #e5e7eb;border-radius:10px;padding:8px 10px;font-size:13px;`;
-  const sendBtn = document.createElement('button');
-  sendBtn.textContent = 'Send';
-  sendBtn.style.cssText = `border:0;border-radius:10px;padding:8px 10px;font-weight:800;background:#111827;color:#fff;cursor:pointer;`;
-  row.appendChild(input); row.appendChild(sendBtn);
-
-  box.appendChild(head); box.appendChild(log); box.appendChild(row);
-  document.body.appendChild(box);
-
-  // Mini pill when minimized
-  const mini = document.createElement('button');
-  mini.id = 'chatMini';
-  mini.style.cssText = `
-    position: fixed; right: 14px; bottom: 14px; z-index: 901;
-    display: none; align-items: center; gap: 8px; border: 0; cursor: pointer;
-    background: rgba(255,255,255,0.95); border-radius: 999px; padding: 8px 12px;
-    box-shadow: 0 10px 20px rgba(0,0,0,.16); font-weight: 900;`;
-  mini.innerHTML = `💬 Chat <span id="chatUnread" style="display:none;min-width:18px;height:18px;border-radius:9px;background:#ef4444;color:#fff;font-size:11px;font-weight:900;display:inline-flex;align-items:center;justify-content:center;"></span>`;
-  document.body.appendChild(mini);
-
-  minBtn.onclick = ()=> setChatMinimized(true);
-  mini.onclick   = ()=> setChatMinimized(false);
-  sendBtn.onclick = sendChat;
-  input.addEventListener('keydown', (e)=>{ if(e.key==='Enter'){ e.preventDefault(); sendChat(); } });
-
-  _chat = { box, log, input, sendBtn, head, minBtn, mini, unread:0, everUnlocked:false, minimized:false, lastReadTs: Number(localStorage.getItem(chatStorageKey())||0) };
-  return _chat;
-}
-function setChatMinimized(min){
-  const ui = ensureChatUI();
-  _chat.minimized = !!min;
-  ui.box.style.display = min ? 'none' : 'flex';
-  ui.mini.style.display = min ? 'inline-flex' : 'none';
-  if (!min) markChatRead();
-}
-function bumpUnread(){
-  _chat.unread++;
-  const badge = document.getElementById('chatUnread');
-  if (badge){ badge.style.display = 'inline-flex'; badge.textContent = String(_chat.unread); }
-}
-function resetUnread(){
-  _chat.unread = 0;
-  const badge = document.getElementById('chatUnread');
-  if (badge){ badge.style.display = 'none'; }
-}
-function markChatRead(){
-  // last message timestamp
-  const rows = _chat.log?.querySelectorAll('[data-ts]');
-  if (!rows || !rows.length) return;
-  const last = Number(rows[rows.length-1].dataset.ts || 0);
-  if (last > _chat.lastReadTs){
-    _chat.lastReadTs = last;
-    try{ localStorage.setItem(chatStorageKey(), String(last)); }catch{}
-  }
-  resetUnread();
-}
-function updateChatVisibility(both, seats){
-  const ui = ensureChatUI();
-  if (both) _chat.everUnlocked = true;
-  const someoneSeated = isValidPlayerId(seats?.K) || isValidPlayerId(seats?.C);
-  const show = _chat.everUnlocked || someoneSeated;
-  if (!_chat.minimized) ui.box.style.display = show ? 'flex' : 'none';
-  ui.mini.style.display = (_chat.minimized && show) ? 'inline-flex' : 'none';
-}
-
-/* render/send */
-function renderChat(messages = []){
-  ensureChatUI();
-  const me = getPlayerId();
-  const beforeScroll = _chat.log.scrollTop + _chat.log.clientHeight >= _chat.log.scrollHeight - 6;
-  _chat.log.innerHTML = '';
-  messages.forEach(m=>{
-    const row = document.createElement('div');
-    row.dataset.ts = m.ts || 0;
-    const mine = m.pid === me;
-    row.style.cssText = `align-self:${mine?'flex-end':'flex-start'};max-width:85%;padding:6px 10px;border-radius:12px;` +
-      `background:${mine?'#111827':'#e5e7eb'};color:${mine?'#fff':'#111827'};font-size:13px;font-weight:600;`;
-    row.textContent = m.text || '';
-    _chat.log.appendChild(row);
-  });
-  if (beforeScroll) _chat.log.scrollTop = _chat.log.scrollHeight;
-
-  // unread accounting
-  const newest = messages.length ? Number(messages[messages.length-1].ts || 0) : 0;
-  if (newest > _chat.lastReadTs){
-    const meVisible = !_chat.minimized && !document.hidden;
-    if (meVisible) {
-      markChatRead();
-    } else {
-      bumpUnread();
-    }
-  }
-}
-async function sendChat(){
-  if (!_chat.input || !roomRef) return;
-  const text = (_chat.input.value || '').trim();
-  if (!text) return;
-  _chat.input.value = '';
-
-  // Store messages as an array on the room (simple, two users)
-  try{
-    await window.firebaseRunTransaction(db, async (tx)=>{
-      const snap = await tx.get(roomRef);
-      const d = snap.data() || {};
-      const arr = Array.isArray(d.chat) ? d.chat.slice(-99) : [];
-      arr.push({ text, ts: Date.now(), seat, pid: getPlayerId() });
-      tx.update(roomRef, { chat: arr });
-    });
-  }catch(e){
-    console.warn("[DL] chat send failed", e);
-  }
-}
-
-/* =================== UI refs =================== */
-const lineA = byId("lineA"), lineB = byId("lineB");
-const etaA = byId("etaA"), etaB = byId("etaB");
-const barA = byId("barA"), barB = byId("barB");
-const mapA = byId("mapA"), mapB = byId("mapB");
-const dealBtn = byId("deal"), resetBtn = byId("reset");
-const betIn = byId("betIn");
-const bankK = byId("bankK"), bankC = byId("bankC");
-const bubK = byId("bubK"), bubC = byId("bubC");
-const autoAirportPill = byId("autoAirport");
-
-/* Face nodes */
-const K_eyeL = byId("K_eyeL"), K_eyeR = byId("K_eyeR"), K_mouth = byId("K_mouth");
-const C_eyeL = byId("C_eyeL"), C_eyeR = byId("C_eyeR"), C_mouth = byId("C_mouth");
-
-/* =================== Config =================== */
-const MIN_BET = 25;
-const REAL_TIME_RACING = true;
-const FIRST_PING_DELAY = 60 * 1000;         // 60s
-const LIVE_UPDATE_INTERVAL = 3 * 60 * 1000; // 3 minutes
-const MIN_RACE_MINUTES = 12;                // target race length
-const LANDING_MI_THRESHOLD = 3;             // counts as landed at ≤ 3 miles
-const AIRPORTS = {
-  JFK:[40.6413,-73.7781], EWR:[40.6895,-74.1745], LGA:[40.7769,-73.8740],
-  YYZ:[43.6777,-79.6248], YUL:[45.4706,-73.7408], YVR:[49.1951,-123.1779],
-  BOS:[42.3656,-71.0096], PHL:[39.8729,-75.2437], PIT:[40.4915,-80.2329],
-  BWI:[39.1774,-76.6684], DCA:[38.8521,-77.0377], IAD:[38.9531,-77.4565],
-  ATL:[33.6407,-84.4277], MIA:[25.7959,-80.2870], FLL:[26.0726,-80.1527],
-  ORD:[41.9742,-87.9073], MDW:[41.7868,-87.7522], DTW:[42.2124,-83.3534],
-  CLT:[35.2144,-80.9473], RDU:[35.8801,-78.7880], BNA:[36.1263,-86.6774],
-  DFW:[32.8998,-97.0403], DAL:[32.8471,-96.8517], IAH:[29.9902,-95.3368],
-  DEN:[39.8561,-104.6739], SLC:[40.7899,-111.9791], LAS:[36.0840,-115.1537],
-  LAX:[33.9416,-118.4085], SFO:[37.6213,-122.3790], SEA:[47.4502,-122.3088],
-  PHX:[33.4342,-112.0116], MSP:[44.8848,-93.2223], STL:[38.7487,-90.3700],
-  MCO:[28.4312,-81.3081], SAN:[32.7338,-117.1933], PDX:[45.5898,-122.5951]
-};
-
-/* =================== State =================== */
-const S = {
-  bank: {K:0, C:0},
-  airport: null,
-  bet: 50, live: true,
-  dealt: null, destPos:null,
-  maps: {A:null, B:null},
-  racing:false, chosen:null, roundSeed:null, lastWinner:null,
-  turn:"K",
-  raceStartTime: null,
-  raceDuration: null,
-  pickedBy: {A:null, B:null},
-  odds: null,
-
-  // Baseline for banner countdown (anchored at race start; only moved downward)
-  etaBaseline: { A: null, B: null },
-  etaBaselineTime: null,
-  _lastBannerUpdate: 0,
-  _stableLeader: null,
-  _leaderLockUntil: 0,
-  _resolving: false,
-  _animationRunning: false,
-
-  // live update timing
-  lastLiveUpdateAt: null,
-  nextLiveUpdateAt: null,
-  _liveIntervalId: null,
-  _liveTimeoutId: null,
-  _liveFetchInFlight: false,
-
-  // segment anchors + landed flags
-  seg: {
-    A: { startPos: null, startTime: 0, etaAtStart: 0 },
-    B: { startPos: null, startTime: 0, etaAtStart: 0 }
-  },
-  _landed: { A:false, B:false },
-
-  // map view control
-  _allowAutoFit: { A:true, B:true }
-};
-
-/* =================== Utilities =================== */
-const fmtMoney = (n)=>{ const sign = n >= 0 ? '+' : ''; return `${sign}${Math.abs(n).toLocaleString()}`; };
-const fmtUSD   = (n)=> `$${Math.round(n).toLocaleString()}`;
+/* =================== tiny helpers =================== */
+const $ = (id)=> document.getElementById(id);
+const opp = (s)=> s === "E" ? "K" : "E";
 const clamp = (v,lo,hi)=> Math.max(lo, Math.min(hi, v));
-const fmtClock = (minF)=>{
-  const m = Math.max(0, Math.floor(minF));
-  const s = Math.max(0, Math.floor((minF - m) * 60));
-  return `${m}:${s.toString().padStart(2,'0')}`;
+const pick1 = (arr)=> arr[Math.floor(Math.random()*arr.length)];
+const money = (n)=> (n < 0 ? "-$" : "$") + Math.abs(Math.round(n)).toLocaleString();
+const fmtClock = (min)=>{
+  if (!Number.isFinite(min)) return "--:--";
+  const s = Math.max(0, Math.round(min*60));
+  return `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
 };
-const kmToMi = (km)=> Math.round(km * 0.621371);
-const sleep = (ms)=> new Promise(r=>setTimeout(r, ms));
+const esc = (s)=> String(s ?? "").replace(/[&<>"']/g, c=>({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const toRad = (d)=> d*Math.PI/180;
+function nm(aLat,aLon,bLat,bLon){
+  const dLat=toRad(bLat-aLat), dLon=toRad(bLon-aLon);
+  const s=Math.sin(dLat/2)**2 + Math.cos(toRad(aLat))*Math.cos(toRad(bLat))*Math.sin(dLon/2)**2;
+  return 3440.065*2*Math.asin(Math.sqrt(s));
+}
+function bearing(aLat,aLon,bLat,bLon){
+  const y=Math.sin(toRad(bLon-aLon))*Math.cos(toRad(bLat));
+  const x=Math.cos(toRad(aLat))*Math.sin(toRad(bLat))-Math.sin(toRad(aLat))*Math.cos(toRad(bLat))*Math.cos(toRad(bLon-aLon));
+  return (Math.atan2(y,x)*180/Math.PI+360)%360;
+}
+const angleDiff = (a,b)=> Math.abs(((a-b)+540)%360-180);
+/* Same model as the Worker: cruise at ground speed, ~12 min for the last 40nm */
+function estEta(distNm, gs){
+  const v = Math.max(gs||0, 200);
+  return Math.max(0, distNm-40)/v*60 + Math.min(distNm,40)/40*12;
+}
+/* Dead-reckon a position forward from the last real fix (max 25s) */
+function project(p, now=Date.now()){
+  const dt = clamp((now - p.at)/1000, 0, 25);
+  const d = (p.gs||0) * dt / 3600;                       // nm
+  const br = toRad(p.track||0), lat = toRad(p.lat);
+  return [p.lat + d*Math.cos(br)/60, p.lon + d*Math.sin(br)/(60*Math.cos(lat))];
+}
+async function getJSON(url, ms=20000){
+  const ctrl = new AbortController(); const t = setTimeout(()=>ctrl.abort(), ms);
+  try{
+    const r = await fetch(url, { signal: ctrl.signal, cache:"no-store" });
+    const body = await r.json().catch(()=> ({}));
+    if (!r.ok) throw Object.assign(new Error(body?.error || `HTTP ${r.status}`), { status:r.status, body });
+    return body;
+  } finally { clearTimeout(t); }
+}
+const store = {
+  get(k){ try{ return JSON.parse(localStorage.getItem(k)); }catch{ return null; } },
+  set(k,v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch{} },
+};
+function toast(msg, ms=3200){
+  const el = document.createElement("div"); el.className="toast"; el.textContent=msg;
+  document.body.appendChild(el); setTimeout(()=>el.remove(), ms);
+}
 
-function lerp(a,b,t){ return [ a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t ]; }
-function clamp01(x){ return Math.max(0, Math.min(1, x)); }
-function milesBetween(lat1, lon1, lat2, lon2){
-  const Rk=6371, toRad=Math.PI/180;
-  const dLat=(lat2-lat1)*toRad, dLon=(lon2-lon1)*toRad;
-  const s1=Math.sin(dLat/2), s2=Math.sin(dLon/2);
-  const c=2*Math.asin(Math.sqrt(s1*s1 + Math.cos(lat1*toRad)*Math.cos(lat2*toRad)*s2*s2));
-  return Math.round(Rk*c*0.621371);
+/* =================== the cast =================== */
+const CAST = {
+  E: { name:"Earl", idle:"./cajun_idle.png", talk:"./cajun_talk.png" },
+  K: { name:"Kessler", idle:"./kessler_idle.png", talk:"./kessler_talk.png" },
+};
+const LINES = {
+  E: {
+    hello: ["Pull up a chair, Kessler. Drinks are on the Diplomat's Club.","I've been sittin' in this lounge since the Carter administration. Let's play.","You look like a man who wants to lose some money."],
+    pickFav: ["I'll take the {f} out of {c}. That bird's practically on the ground.","Gimme the {f} from {c}. I can smell the jet fuel from here.","{f}, {c}. Never bet against a sure thing, son."],
+    pickDog: ["I like the {f} from {c}. I like a long shot. Reminds me of my third marriage.","The {f} out of {c}. Call it a Texas hunch.","Put me on {c}. Pilots out of {c} fly angry."],
+    line: ["How much you want to lose?","Name your number, Kessler.","My accountant's watchin', so make it interesting."],
+    lead: ["Look at her come down. Smooth as Tennessee whiskey.","That's a pilot who wants his dinner.","Ha! You see that descent? That's money."],
+    trail: ["That boy's flyin' like he's on a sightseein' tour.","Somebody tell him the runway's thataway.","Come on now, put the gear down. Daddy's got a bet."],
+    holding: ["Uh oh. She's circlin'. Must be weather.","Holdin' pattern. That's the Lord testin' me."],
+    final: ["Here she comes! Gear down, flaps out!","Final approach, Kessler. Get your wallet."],
+    win: ["Ha! Pay the man. And by the man, I mean me.","That's how we do it in Texas.","Another round, on you."],
+    lose: ["Well, I'll be. Put it on my tab.","Easy come, easy go. Mostly come.","Fine. FINE. Double or nothin'?"],
+    broke: ["You cleaned me out. My wife's gonna kill me.","Well, son. You beat the Texan. Get outta here."],
+    champ: ["Kessler's busted! Don't worry, I'll buy you a ginger ale."],
+    idle: ["You ever been to Houston? Don't.","The trick is knowin' the winds, son.","These chairs are better than first class."],
+  },
+  K: {
+    hello: ["Earl, the board is HOT tonight.","Oh, I'm feelin' it. I'm feelin' the jet stream.","Earl, I've got a system."],
+    pickFav: ["I want the {f}. {c}! Big tailwinds out of {c}, Earl.","{f} from {c}. That's a pilot with somewhere to be.","Give me {c}. I've got a feeling about {c}."],
+    pickDog: ["The {f} out of {c}! Nobody sees it coming!","{c}, baby. I'm going with my gut.","I'm takin' the {f}. You want odds? I'll take odds."],
+    line: ["Let's make it interesting, Earl.","I'm good for it. Mostly."],
+    lead: ["Yeah! Look at that descent! That's a man who wants to land!","Giddyup!","Oh, he's diving! He's DIVING, Earl!"],
+    trail: ["Come on, come on, put the flaps down!","What is he DOING up there?","He's sightseeing! Who sightsees?!"],
+    holding: ["He's CIRCLING? Who told him to circle?!","No no no, don't go around!"],
+    final: ["Here he comes, here he comes!","Short final, Earl. SHORT FINAL."],
+    win: ["Oh, mama! Pay up, Earl!","I'm on a roll! I'm untouchable!","That's the system, Earl. The SYSTEM."],
+    lose: ["That's a crooked runway, Earl. Crooked!","I want a recount.","He landed on purpose. On PURPOSE."],
+    broke: ["I'm busted. Can you spot me a ginger ale?"],
+    champ: ["I took the Texan! I TOOK THE TEXAN!"],
+    idle: ["You know these lounge cashews are free, right?","I could live here, Earl. I could LIVE here.","Earl, you ever think about the people on these planes?"],
+  }
+};
+const TAUNTS = ["Pay up!","Get the gear down!","That's a crooked runway.","Double or nothing?","Giddyup!"];
+
+function line(seat, key, vars={}){
+  const t = pick1(LINES[seat][key] || [""]);
+  return t.replace(/\{f\}/g, vars.f || "that one").replace(/\{c\}/g, vars.c || "out there");
 }
-function destLatLng(){
-  const d = S.destPos || {};
-  const lng = d.lng ?? d.lon ?? -73.7781;
-  const lat = d.lat ?? 40.6413;
-  return [lat, lng];
-}
-function anchorSegment(which, startPosLatLng, etaMinutes, when=Date.now()){
-  S.seg[which] = {
-    startPos: startPosLatLng,
-    startTime: when,
-    etaAtStart: Math.max(0.01, Number(etaMinutes) || 0.01)
+
+/* =================== state =================== */
+// G is the shared game state: in solo it lives here (and localStorage), in a room it mirrors the Firestore doc.
+let G = freshState("solo");
+let mode = "solo";          // "solo" | "room"
+let mySeat = "K";           // solo: always Kessler
+let room = null;            // { id, ref, unsub, fb }
+let live = { E:null, K:null };   // last real fix per seat (client-side only)
+let missSince = { E:null, K:null };
+let missCount = { E:0, K:0 };
+let pollTimer = null, lineTimer = null, earlTimer = null, idleTimer = null;
+let banterState = { leader:null, phase:{E:"",K:""}, lastSay:0 };
+
+function freshState(kind){
+  return {
+    v: 2,
+    airport: store.get("dl.airport") || "JFK",
+    bank: { ...(kind === "room" ? ROOM_START : SOLO_START) },
+    turn: "K",
+    phase: "loading",           // loading | picking | line | racing | done | over
+    board: null,                // { flights, updatedAt, airport }
+    picks: { E:null, K:null },  // full flight objects
+    bet: 100,
+    odds: null,                 // { fav, mult, eta:{E,K} }
+    race: null,                 // { startedAt, startDist:{E,K} }
+    result: null,               // { winner, payout, reason, at }
+    stats: { w:0, l:0, best:0 },
+    say: null,                  // { seat, text, ts } (rooms)
   };
 }
-function segRemaining(which, now=Date.now()){
-  const seg = S.seg[which];
-  if (!seg || !seg.startPos) return { t:0, rem: S.dealt?.[which]?.etaMinutes ?? 0 };
-  const elapsedMin = Math.max(0, (now - seg.startTime)/60000);
-  const rem = Math.max(0, seg.etaAtStart - elapsedMin);
-  const t = seg.etaAtStart <= 0 ? 1 : clamp01(1 - (rem / seg.etaAtStart));
-  return { t, rem };
-}
-function segPos(which, now=Date.now()){
-  const seg = S.seg[which];
-  const dst = destLatLng();
-  if (!seg || !seg.startPos) return dst;
-  const { t, rem } = segRemaining(which, now);
-  if (t >= 0.999 || rem <= 0.01) return dst;
-  return lerp(seg.startPos, dst, t);
-}
-
-// fetch with timeout
-async function fetchJSON(url, timeoutMs=9000){
-  const ctrl = new AbortController();
-  const t = setTimeout(()=>ctrl.abort(), timeoutMs);
-  try{
-    const r = await fetch(url, { cache:"no-store", signal: ctrl.signal });
-    if(!r.ok) throw new Error(`HTTP ${r.status}`);
-    return await r.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* ---------- Bearing + plane icon helpers (for Leaflet) ---------- */
-function bearingDeg(fromLatLng, toLatLng){
-  const toRad = (d)=>d*Math.PI/180, toDeg=(r)=>r*180/Math.PI;
-  const [lat1,lon1] = [toRad(fromLatLng[0]), toRad(fromLatLng[1])];
-  const [lat2,lon2] = [toRad(toLatLng[0]), toRad(toLatLng[1])];
-  const dLon = lon2 - lon1;
-  const y = Math.sin(dLon) * Math.cos(lat2);
-  const x = Math.cos(lat1)*Math.sin(lat2) - Math.sin(lat1)*Math.cos(lat2)*Math.cos(dLon);
-  return (toDeg(Math.atan2(y, x)) + 360) % 360;
-}
-function planeDivIcon(angleDeg=0, color="#1e90ff"){
-  const svg = `
-    <div class="plane-rot" style="transform: rotate(${Math.round(angleDeg)}deg)">
-      <svg viewBox="0 0 64 64" aria-hidden="true">
-        <path d="M32 3l6 17h15L32 39l5 16-5-3-5 3 5-16L11 20h15z"
-              fill="${color}" stroke="#0c4a8e" stroke-width="2" stroke-linejoin="round"/>
-      </svg>
-    </div>`;
-  return L.divIcon({ className: 'plane', html: svg, iconSize: [28,28], iconAnchor: [14,14] });
-}
-function rotatePlane(which, deg){
-  const M = S.maps[which];
-  if(!M) return;
-  if (!M._rotEl) M._rotEl = M.plane.getElement()?.querySelector('.plane-rot');
-  if (M._rotEl) M._rotEl.style.transform = `rotate(${Math.round(deg)}deg)`;
-}
-
-/* =================== Kapow overlays =================== */
-function showKapow(title, opts={}){
-  const {
-    subtitle = "",
-    palette = ["#3EB7C2","#EAC54F","#E11D48","#34D399"],
-    ms = 1600
-  } = opts;
-
-  const root = document.createElement("div");
-  root.className = "kapow";
-  root.innerHTML = `
-  <svg viewBox="0 0 1200 800" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <g class="burst">
-      <polygon fill="${palette[0]}" points="600,20 690,150 870,130 770,250 920,340 740,350 800,520 620,420 600,610 580,420 400,520 460,350 280,340 430,250 330,130 510,150"/>
-      <polygon fill="${palette[1]}" opacity=".95" points="600,90 665,185 800,175 720,255 820,320 700,325 740,460 620,390 600,510 580,390 460,460 500,325 380,320 480,255 400,175 535,185"/>
-      <polygon fill="${palette[2]}" opacity=".92" points="600,180 650,235 720,228 670,268 725,305 660,308 682,380 620,340 600,410 580,340 518,380 540,308 475,305 530,268 480,228 550,235"/>
-      <rect x="365" y="300" rx="20" ry="20" width="470" height="180" fill="${palette[3]}"/>
-      <text class="word" x="600" y="385" font-size="92" text-anchor="middle">${title}</text>
-      ${subtitle ? `<text class="sub" x="600" y="430" font-size="28" text-anchor="middle">${subtitle}</text>` : ""}
-    </g>
-  </svg>`;
-  document.body.appendChild(root);
-  setTimeout(()=> root.remove(), ms);
-}
-
-/* =================== Connection Status =================== */
-let connectionFailures = 0;
-function updateConnectionStatus(success) {
-  const dot = byId('liveDot');
-  const txt = byId('liveText');
-
-  if (success) {
-    connectionFailures = 0;
-    if (dot) dot.style.background = '#22c55e';
-    if (txt) txt.textContent = 'Live';
-  } else {
-    connectionFailures++;
-    if (connectionFailures >= 2) {
-      if (dot) dot.style.background = '#f59e0b';
-      if (txt) txt.textContent = 'Interpolating';
-    }
-  }
-
-  // Legacy corner badge fallback
-  let el = document.getElementById('connection-status');
-  if (!byId('livePill')) {
-    if (!el) {
-      el = document.createElement('div');
-      el.id = 'connection-status';
-      el.style.cssText = `
-        position: fixed; top: 10px; right: 10px; padding: 6px 12px;
-        background: rgba(255,255,255,0.9); border-radius: 20px; font-size: 12px; font-weight: 700;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.1); z-index: 1000;`;
-      document.body.appendChild(el);
-    }
-    el.innerHTML = success ? '🟢 Live' : (connectionFailures >= 2 ? '🟡 Interpolating' : '🟢 Live');
-  }
-}
-
-/* ===== Turn-based control lock ===== */
-function updateTurnControls(){
-  const myTurn = (seat === S.turn);
-  const canAct = myTurn && !S.racing && (seat === "K" || seat === "C");
-  if (dealBtn) dealBtn.disabled = !canAct;
-  if (betIn)  betIn.disabled  = !canAct;
-}
-
-/* =================== Live Flight Updates =================== */
-async function updateLivePositions() {
-  if(!S.racing || !S.dealt || !S.live || !S.airport) return;
-  if(S._liveFetchInFlight) { console.log("[DL] Live fetch already in flight, skipping"); return; }
-
-  S._liveFetchInFlight = true;
-  S.lastLiveUpdateAt = Date.now();
-  S.nextLiveUpdateAt = S.lastLiveUpdateAt + LIVE_UPDATE_INTERVAL;
-
-  const ida = S.dealt?.A?.icao24 || "";
-  const idb = S.dealt?.B?.icao24 || "";
-  const hex = /^[0-9a-f]{6}$/i;
-  const trackList = [ida, idb].filter(id => id && hex.test(id));
-  if (trackList.length === 0) { S._liveFetchInFlight = false; return; }
-
-  let attempts = 0;
-  const maxAttempts = 3;
-  while (attempts < maxAttempts) {
-    try {
-      const url = `${LIVE_PROXY}?airport=${encodeURIComponent(S.airport)}&track=${encodeURIComponent(trackList.join(','))}`;
-      console.log(`[DL] Fetching live updates (attempt ${attempts + 1})...`);
-      const data = await fetchJSON(url, 9000 + (attempts * 2000));
-
-      if (typeof data.updatedAt === "number") {
-        S.lastLiveUpdateAt = data.updatedAt;
-        S.nextLiveUpdateAt = S.lastLiveUpdateAt + LIVE_UPDATE_INTERVAL;
-      }
-
-      let updatedA = null, updatedB = null;
-      if (Array.isArray(data.tracked)) {
-        updatedA = data.tracked.find(f => ida && f.icao24 && f.icao24.toLowerCase() === ida.toLowerCase());
-        updatedB = data.tracked.find(f => idb && f.icao24 && f.icao24.toLowerCase() === idb.toLowerCase());
-        console.log("[DL] Tracked results:", { foundA: !!updatedA, foundB: !!updatedB });
-      }
-
-      let changed = false;
-
-      function rebase(which, updated){
-        const f = S.dealt[which];
-        const now = Date.now();
-
-        // If live pos is basically at destination, snap to landed immediately
-        if (updated.pos && Number.isFinite(updated.pos.lat) && Number.isFinite(updated.pos.lng)) {
-          const [dlat, dlng] = destLatLng();
-          const dmi = milesBetween(updated.pos.lat, updated.pos.lng, dlat, dlng);
-          if (dmi <= LANDING_MI_THRESHOLD) {
-            f.pos = { lat: updated.pos.lat, lng: updated.pos.lng };
-            S._landed[which] = true;
-            anchorSegment(which, [dlat, dlng], 0, now);
-            f.etaMinutes = 0;
-            changed = true;
-            return; // done
-          }
-        }
-
-        const P = segPos(which, now);
-
-        const hasLive = !!(updated.pos && Number.isFinite(updated.pos.lat) && Number.isFinite(updated.pos.lng));
-        if (hasLive) f.pos = { lat: updated.pos.lat, lng: updated.pos.lng };
-
-        let apiETA = Number.isFinite(updated.etaMinutes) ? updated.etaMinutes : f.etaMinutes;
-
-        const raceStart = S.raceStartTime || now;
-        const elapsedSinceRaceStart = (now - raceStart) / 60000;
-        const originalETA = S.etaBaseline[which] ?? f.etaMinutes;
-        const expectedRemaining = Math.max(0, originalETA - elapsedSinceRaceStart);
-        const MAX_UP_MIN = 2;
-        const adjustedETA = Math.min(apiETA, expectedRemaining + MAX_UP_MIN);
-
-        S.seg[which] = { startPos: [P[0], P[1]], startTime: now, etaAtStart: Math.max(0.01, adjustedETA) };
-        f.etaMinutes = adjustedETA;
-
-        if (S.etaBaselineTime == null) S.etaBaselineTime = raceStart;
-        const delta = expectedRemaining - adjustedETA;
-        if (delta > 0) {
-          S.etaBaseline[which] = (S.etaBaseline[which] ?? originalETA) - delta;
-        }
-
-        changed = true;
-      }
-
-      if (updatedA && !S._landed.A) rebase('A', updatedA);
-      if (updatedB && !S._landed.B) rebase('B', updatedB);
-
-      if(changed) {
-        renderDealt(/*noFit*/ true); // don't force fit on live bumps
-      }
-      
-      updateConnectionStatus(true);
-      S._liveFetchInFlight = false;
-      break;
-      
-    } catch(e) {
-      attempts++;
-      console.warn(`[DL] Live update attempt ${attempts} failed`, e.message || e);
-      if (attempts >= maxAttempts) {
-        console.warn("[DL] All live update attempts failed, continuing with interpolation");
-        updateConnectionStatus(false);
-        S._liveFetchInFlight = false;
-      } else {
-        await new Promise(res => setTimeout(res, 1000 * attempts));
-      }
-    }
-  }
-  S._liveFetchInFlight = false;
-}
-
-/* =================== Race Animation with Live Updates =================== */
-function startRaceAnimation(){
-  if(!S.dealt || !S.racing) return;
-  if(S._animationRunning) { console.log("[DL] Animation already running, skipping duplicate start"); return; }
-  S._animationRunning = true;
-
-  const {A,B} = S.dealt;
-  let raceMs;
-
-  if(REAL_TIME_RACING){
-    raceMs = Math.min(A.etaMinutes, B.etaMinutes) * 60 * 1000;
-    setLog(`LIVE RACE at ${S.airport}! Updates every 3 min. First to land wins!`);
-  }else{
-    raceMs = 6500;
-  }
-
-  // Ensure anchors exist (e.g., joined mid-race)
-  ['A','B'].forEach(k=>{
-    if (!S.seg[k]?.startPos) {
-      const f = S.dealt[k];
-      let start;
-      if (f?.pos?.lat != null && (f.pos.lng ?? f.pos.lon) != null){
-        start = [f.pos.lat, (f.pos.lng ?? f.pos.lon)];
-      } else {
-        const g = guessPos(f);
-        start = [g[0], g[1]];
-      }
-      anchorSegment(k, start, f.etaMinutes, S.raceStartTime || Date.now());
-    }
-  });
-
-  if (!S.raceStartTime) S.raceStartTime = Date.now();
-  S.raceDuration = raceMs;
-
-  if (!S.etaBaselineTime) {
-    S.etaBaseline = { A: S.dealt.A.etaMinutes, B: S.dealt.B.etaMinutes };
-    S.etaBaselineTime = S.raceStartTime;
-    S._stableLeader = null; S._leaderLockUntil = 0; S._lastBannerUpdate = 0;
-  }
-
-  // Clear any existing timers
-  if (S._liveTimeoutId) { clearTimeout(S._liveTimeoutId); S._liveTimeoutId = null; }
-  if (S._liveIntervalId) { clearInterval(S._liveIntervalId); S._liveIntervalId = null; }
-  
-  // Set up live timers
-  S._liveTimeoutId = setTimeout(()=>{ 
-    S._liveTimeoutId = null;
-    if(S.racing) updateLivePositions(); 
-  }, FIRST_PING_DELAY);
-  
-  S.nextLiveUpdateAt = (S.lastLiveUpdateAt || S.raceStartTime) + FIRST_PING_DELAY;
-  S._liveIntervalId = setInterval(()=>{ 
-    if(S.racing) updateLivePositions(); 
-  }, LIVE_UPDATE_INTERVAL);
-
-  const timerEl = byId("log");
-  (function step(){
-    if(!S.racing){ 
-      S._animationRunning = false;
-      if (S._liveTimeoutId) { clearTimeout(S._liveTimeoutId); S._liveTimeoutId = null; }
-      if (S._liveIntervalId) { clearInterval(S._liveIntervalId); S._liveIntervalId = null; }
-      return; 
-    }
-
-    const now = Date.now();
-
-    // Progress bars via segments
-    const { t: tA, rem: remSegA } = segRemaining('A', now);
-    const { t: tB, rem: remSegB } = segRemaining('B', now);
-    barA.style.width = (tA*100).toFixed(1)+"%";
-    barB.style.width = (tB*100).toFixed(1)+"%";
-
-    // Plane positions (don't move already-landed markers)
-    if(S.maps.A && S.maps.B){
-      const dst = destLatLng();
-      if (!S._landed.A) {
-        const pA = segPos('A', now);
-        S.maps.A.plane.setLatLng(pA);
-        S.maps.A.line.setLatLngs([pA, dst]);
-        rotatePlane('A', bearingDeg(pA, dst));
-      }
-      if (!S._landed.B) {
-        const pB = segPos('B', now);
-        S.maps.B.plane.setLatLng(pB);
-        S.maps.B.line.setLatLngs([pB, dst]);
-        rotatePlane('B', bearingDeg(pB, dst));
-      }
-    }
-
-    // --- 1 Hz banner + ETA/miles ---
-    if (REAL_TIME_RACING && S.racing) {
-      if (now - S._lastBannerUpdate >= 1000) {
-        const baseTime = S.etaBaselineTime || S.raceStartTime || now;
-        const elapsedMinSinceBase = Math.max(0, (now - baseTime) / 60000);
-
-        const clockA = Math.max(0, (S.etaBaseline.A ?? 0) - elapsedMinSinceBase);
-        const clockB = Math.max(0, (S.etaBaseline.B ?? 0) - elapsedMinSinceBase);
-
-        const segA = segRemaining('A', now);
-        const segB = segRemaining('B', now);
-
-        const showA = Math.max(segA.rem, clockA);
-        const showB = Math.max(segB.rem, clockB);
-
-        const [dlat, dlng] = destLatLng();
-        const [alat, alng] = segPos('A', now);
-        const [blat, blng] = segPos('B', now);
-        const distA = milesBetween(alat, alng, dlat, dlng);
-        const distB = milesBetween(blat, blng, dlat, dlng);
-
-        const mphA = showA > 0 ? Math.round((distA / showA) * 60) : 0;
-        const mphB = showB > 0 ? Math.round((distB / showB) * 60) : 0;
-
-        if (S.chosen) {
-          const landedA_and = S._landed.A || ((tA >= 0.999 || remSegA <= 0.01) && (distA <= LANDING_MI_THRESHOLD));
-          const landedB_and = S._landed.B || ((tB >= 0.999 || remSegB <= 0.01) && (distB <= LANDING_MI_THRESHOLD));
-          
-          etaA.textContent = landedA_and
-            ? "Landed"
-            : `ETA ${fmtClock(showA)} — ~${distA} mi · ~${mphA} mph`;
-
-          etaB.textContent = landedB_and
-            ? "Landed"
-            : `ETA ${fmtClock(showB)} — ~${distB} mi · ~${mphB} mph`;
-        }
-
-        const rawLeader = showA < showB ? 'A' : 'B';
-        const HYSTERESIS_MS = 2000;
-        if (S._stableLeader == null) {
-          S._stableLeader = rawLeader;
-          S._leaderLockUntil = now + HYSTERESIS_MS;
-        } else if (rawLeader !== S._stableLeader && now >= S._leaderLockUntil) {
-          S._stableLeader = rawLeader;
-          S._leaderLockUntil = now + HYSTERESIS_MS;
-        }
-
-        const lead = S._stableLeader;
-        const lag  = lead === 'A' ? 'B' : 'A';
-        const leadRem = lead === 'A' ? showA : showB;
-        const lagRem  = lead === 'A' ? showB : showA;
-        const gap = Math.max(0, lagRem - leadRem);
-
-        const nextAt = S.nextLiveUpdateAt || (S.raceStartTime + FIRST_PING_DELAY);
-        const secToNext = Math.ceil(Math.max(0, nextAt - now) / 1000);
-        const mm = Math.floor(secToNext/60), ss = String(secToNext%60).padStart(2,'0');
-
-        timerEl.textContent =
-          `LIVE RACE @ ${S.airport} — Flight ${lead} leads — ETA ${fmtClock(leadRem)} ` +
-          `(${lag} ${fmtClock(lagRem)}, Δ${fmtClock(gap)}) · next update in ${mm}:${ss}`;
-
-        S._lastBannerUpdate = now;
-
-        const landedA = (S._landed.A || remSegA <= 0.01 || tA >= 0.999) && (distA <= LANDING_MI_THRESHOLD);
-        const landedB = (S._landed.B || remSegB <= 0.01 || tB >= 0.999) && (distB <= LANDING_MI_THRESHOLD);
-
-        if (!S._landed.A && landedA) {
-          S._landed.A = true;
-          if (S.maps.A) {
-            S.maps.A.plane.setLatLng([dlat, dlng]);
-            S.maps.A.line.setLatLngs([[dlat, dlng], [dlat, dlng]]);
-          }
-          S.seg.A.startPos = [dlat, dlng];
-          S.seg.A.startTime = now;
-          S.seg.A.etaAtStart = 0;
-          showKapow("LANDED", { palette: ["#40BAC6","#F2CF59","#EF2B59","#34D399"] });
-          if (S.pickedBy.A) showBubble(S.pickedBy.A, "Landed!", 1500);
-        }
-        if (!S._landed.B && landedB) {
-          S._landed.B = true;
-          if (S.maps.B) {
-            S.maps.B.plane.setLatLng([dlat, dlng]);
-            S.maps.B.line.setLatLngs([[dlat, dlng], [dlat, dlng]]);
-          }
-          S.seg.B.startPos = [dlat, dlng];
-          S.seg.B.startTime = now;
-          S.seg.B.etaAtStart = 0;
-          showKapow("LANDED", { palette: ["#40BAC6","#F2CF59","#EF2B59","#34D399"] });
-          if (S.pickedBy.B) showBubble(S.pickedBy.B, "Landed!", 1500);
-        }
-
-        if (landedA || landedB) {
-          if (S._liveTimeoutId) { clearTimeout(S._liveTimeoutId); S._liveTimeoutId = null; }
-          if (S._liveIntervalId) { clearInterval(S._liveIntervalId); S._liveIntervalId = null; }
-          if (seat === S.turn && !S._resolving) resolve();
-          return;
-        }
-      }
-    }
-
-    requestAnimationFrame(step);
-  })();
-}
-
-/* =================== FACES ENGINE =================== */
-function showBubble(which, text, ms=1400){ 
-  const el = which==="K" ? bubK : bubC; 
-  if(!el) return; 
-  el.textContent = text; 
-  el.classList.add("show"); 
-  setTimeout(()=>el.classList.remove("show"), ms); 
-}
-function talk(which, on=true){ 
-  const M = which==="K" ? K_mouth : C_mouth; 
-  if(M) M.classList.toggle("talk", on); 
-}
-function eyes(which, dir="center"){ 
-  const dx = dir==="left"? -6 : dir==="right" ? 6 : 0; 
-  const [L,R] = which==="K" ? [K_eyeL, K_eyeR] : [C_eyeL, C_eyeR]; 
-  if(L&&R){ 
-    L.style.transform=`translate(${dx}px,0)`; 
-    R.style.transform=`translate(${dx}px,0)`; 
-  } 
-}
-function startBlinking(){
-  if(!K_eyeL||!K_eyeR||!C_eyeL||!C_eyeR) return;
-  [[K_eyeL,K_eyeR],[C_eyeL,C_eyeR]].forEach(([l,r])=>{
-    (function loop(){
-      const delay = 1200 + Math.random()*2200;
-      setTimeout(()=>{ 
-        if(l&&r){ 
-          l.classList.add("blink"); 
-          r.classList.add("blink"); 
-          setTimeout(()=>{ 
-            l.classList.remove("blink"); 
-            r.classList.remove("blink"); 
-            loop(); 
-          },120);
-        } 
-      }, delay);
-    })();
-  });
-}
-
-/* =================== Maps =================== */
-function ensureMap(which){
-  if(S.maps[which]) return S.maps[which];
-  const el = which==='A' ? mapA : mapB;
-  try{
-    const m = L.map(el, { zoomControl:true, attributionControl:false });
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 15 }).addTo(m);
-
-    const dstDot = L.circleMarker([0,0], { radius:5, color:'#111827', fillColor:'#111827', fillOpacity:1 }).addTo(m);
-    const pathLine = L.polyline([], { color:'#0ea5e9', weight:3, opacity:.9 }).addTo(m);
-    const plane = L.marker([0,0], { icon: planeDivIcon(0), interactive:false }).addTo(m);
-
-    const group = L.featureGroup([plane, dstDot, pathLine]).addTo(m);
-    S.maps[which] = { map:m, plane, dest: dstDot, line: pathLine, group, _rotEl: null };
-
-    // user interaction locks auto-fit
-    const lock = ()=>{ S._allowAutoFit[which] = false; };
-    m.on('zoomstart', lock);
-    m.on('movestart', lock);
-
-    // cache rotator after DOM attach
-    setTimeout(()=>{ S.maps[which]._rotEl = plane.getElement()?.querySelector('.plane-rot'); }, 0);
-
-    // re-center button
-    const btn = document.createElement('button');
-    btn.textContent = '↺';
-    btn.title = 'Recenter';
-    btn.style.cssText = `position:absolute;top:8px;left:8px;z-index:500;border:0;background:#fff;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.15);padding:4px 8px;font-weight:900;cursor:pointer;`;
-    el.style.position = 'relative';
-    el.appendChild(btn);
-    btn.addEventListener('click', ()=>{
-      S._allowAutoFit[which] = true;
-      // force a fit on next render
-      if (S.dealt) { fitAndRender(which, S.dealt[which], S.destPos, { forceFit:true }); }
-    });
-
-    return S.maps[which];
-  }catch(e){ console.error("[DL] Map init failed:", e); return null; }
-}
-
-function fitAndRender(which, flight, destPos, opts={}){
-  const { forceFit=false } = opts;
-  const M = ensureMap(which); if(!M) return 1;
-  let pos;
-  if(flight.pos?.lat != null && (flight.pos.lng ?? flight.pos.lon) != null){ 
-    const lng = flight.pos.lng ?? flight.pos.lon; 
-    pos = [flight.pos.lat, lng]; 
-  } else { 
-    pos = guessPos(flight); 
-  }
-
-  let dst;
-  if(destPos?.lat != null && (destPos.lng ?? destPos.lon) != null){ 
-    const lng = destPos.lng ?? destPos.lon; 
-    dst=[destPos.lat, lng]; 
-  } else if (AIRPORTS[flight.dest]){ 
-    dst = AIRPORTS[flight.dest]; 
-  } else { 
-    dst = [40.6413,-73.7781]; 
-  }
-
-  M.plane.setLatLng(pos); 
-  M.dest.setLatLng(dst); 
-  M.line.setLatLngs([pos, dst]);
-  rotatePlane(which, bearingDeg(pos, dst));
-
-  // Only fit when allowed (first deal) or when forced by user
-  if (S._allowAutoFit[which] || forceFit){
-    const bounds = L.latLngBounds([pos, dst]).pad(0.35);
-    M.map.fitBounds(bounds, { animate:false });
-  }
-
-  const distKm = L.latLng(pos[0],pos[1]).distanceTo(L.latLng(dst[0],dst[1]))/1000;
-  return kmToMi(distKm);
-}
-
-function guessPos(f){
-  if(f.pos?.lat != null && (f.pos.lng ?? f.pos.lon) != null){ 
-    const lng = f.pos.lng ?? f.pos.lon; 
-    return [f.pos.lat, lng]; 
-  }
-  const d = AIRPORTS[f.dest] || [40.6413,-73.7781];
-  const offsetLat = d[0] + (Math.random()-0.5)*0.6; 
-  const offsetLng = d[1] + (Math.random()-0.5)*0.6; 
-  return [offsetLat, offsetLng];
-}
-
-/* =================== Flight sources =================== */
-async function liveFlights(iata){
-  const url = `${LIVE_PROXY}?airport=${encodeURIComponent(iata)}&minETA=${MIN_RACE_MINUTES}`;
-  const data = await fetchJSON(url, 12000);
-  return data;
-}
-
-function shuffle(arr){
-  const a = arr.slice();
-  for (let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; }
-  return a;
-}
-
-async function findAirportAndFlights(){
-  const candidates = shuffle(Object.keys(AIRPORTS));
-  let lastErr = null;
-
-  for (let i=0; i<candidates.length; i++){
-    const iata = candidates[i];
-    setLog(`Scanning ${iata} for two live arrivals… (${i+1}/${candidates.length})`);
-    try{
-      const data = await liveFlights(iata);
-      const looksSim = data?.A?.icao24?.startsWith?.('sim') || data?.B?.icao24?.startsWith?.('sim') || data?.simulated;
-      if (!looksSim && data?.A && data?.B){
-        return { airport: iata, data };
-      }
-      await sleep(900);
-    }catch(e){
-      lastErr = e;
-      if (/HTTP 503/.test(e.message)) {
-        await sleep(1100);
-      } else {
-        await sleep(800);
-      }
-    }
-  }
-  throw lastErr || new Error("No airports returned two live arrivals.");
-}
-
-/* =================== HUD / Update =================== */
-function updateHUD(){
-  const kEl = bankK, cEl = bankC;
-  kEl.textContent = fmtMoney(S.bank.K);
-  cEl.textContent = fmtMoney(S.bank.C);
-  kEl.className = S.bank.K > 0 ? "you" : S.bank.K < 0 ? "opp" : "zero";
-  cEl.className = S.bank.C > 0 ? "you" : S.bank.C < 0 ? "opp" : "zero";
-
-  betIn.value = S.bet;
-
-  const strong = autoAirportPill?.querySelector("strong");
-  if (strong) strong.textContent = S.airport || "—";
-
-  if(S.bank.K >= 5000 && S.bank.C <= -5000) setLog(` ${nameOf('K').toUpperCase()} WINS THE GAME! +$5,000 vs -$5,000!`);
-  else if(S.bank.C >= 5000 && S.bank.K <= -5000) setLog(` ${nameOf('C').toUpperCase()} WINS THE GAME! +$5,000 vs -$5,000!`);
-}
-
-function renderDealt(noFit=false){
-  const {A,B} = S.dealt || {};
-  if (!A || !B) return;
-  const originA = A.origin && A.origin !== "—" ? A.origin : "???";
-  const originB = B.origin && B.origin !== "—" ? B.origin : "???";
-  lineA.textContent = `A — ${originA} → ${A.dest} (${A.callsign || A.icao24 || "—"})`;
-  lineB.textContent = `B — ${originB} → ${B.dest} (${B.callsign || B.icao24 || "—"})`;
-
-  const cardA = byId("A"), cardB = byId("B");
-  cardA.querySelectorAll('.picker-badge').forEach(b => b.remove());
-  cardB.querySelectorAll('.picker-badge').forEach(b => b.remove());
-  cardA.className = "card"; cardB.className = "card";
-
-  if(S.pickedBy.A){
-    cardA.classList.add(`picked-${S.pickedBy.A.toLowerCase()}`);
-    const badge = document.createElement('div');
-    badge.className = `picker-badge ${S.pickedBy.A.toLowerCase()}`;
-    badge.textContent = `${nameOf(S.pickedBy.A)}'s`;
-    cardA.appendChild(badge);
-  }
-  if(S.pickedBy.B){
-    cardB.classList.add(`picked-${S.pickedBy.B.toLowerCase()}`);
-    const badge = document.createElement('div');
-    badge.className = `picker-badge ${S.pickedBy.B.toLowerCase()}`;
-    badge.textContent = `${nameOf(S.pickedBy.B)}'s`;
-    cardB.appendChild(badge);
-  }
-
-  try{ 
-    const miA = fitAndRender('A', A, S.destPos, { forceFit: !noFit && S._allowAutoFit.A }); 
-    etaA.dataset.mi = miA; 
-  }catch(e){ console.warn("[DL] Map A render error:", e); }
-  try{ 
-    const miB = fitAndRender('B', B, S.destPos, { forceFit: !noFit && S._allowAutoFit.B }); 
-    etaB.dataset.mi = miB; 
-  }catch(e){ console.warn("[DL] Map B render error:", e); }
-
-  if (!S.chosen) {
-    etaA.textContent = "ETA — (hidden until pick)";
-    etaB.textContent = "ETA — (hidden until pick)";
-  } else {
-    const miA = Number(etaA.dataset.mi || 0);
-    const miB = Number(etaB.dataset.mi || 0);
-    const mphA = A.etaMinutes > 0 ? Math.round((miA / A.etaMinutes) * 60) : 0;
-    const mphB = B.etaMinutes > 0 ? Math.round((miB / B.etaMinutes) * 60) : 0;
-
-    etaA.textContent = `ETA ~ ${Math.round(A.etaMinutes)} min — ~${miA} mi · ~${mphA} mph`;
-    etaB.textContent = `ETA ~ ${Math.round(B.etaMinutes)} min — ~${miB} mi · ~${mphB} mph`;
-  }
-}
-
-/* =================== Round flow =================== */
-async function deal(){
-  if(S.racing) return;
-  if(seat!=="K" && seat!=="C"){ showBubble("K","Join a seat to play!"); return; }
-  if(S.turn !== seat){ showBubble(seat, "Wait for your turn"); return; }  // lock deal to turn owner
-
-  S.bet = clamp(Number(betIn.value||MIN_BET), MIN_BET, 1e9);
-  S.live = true;
-
-  barA.style.width="0%"; barB.style.width="0%";
-  lineA.textContent="Dealing…"; lineB.textContent="Dealing…";
-  etaA.textContent=""; etaB.textContent="";
-
-  showBubble("K","New round!"); showBubble("C","Let's go!");
-  talk("K",true); talk("C",true); setTimeout(()=>{talk("K",false); talk("C",false);}, 900);
-
-  setLog("Scanning airports for two live arrivals…");
-
-  let pickedAirport, data;
-  try{
-    const res = await findAirportAndFlights();
-    pickedAirport = res.airport;
-    data = res.data;
-  }catch(e){
-    console.warn("[DL] Flight fetch error:", e);
-    showError("No live arrivals found right now. Try again in a moment.");
+function saveSolo(){ if (mode === "solo") store.set("dl.solo.v2", G); }
+
+/* Apply a change: locally in solo, to Firestore in a room (render happens on snapshot) */
+async function commit(patch){
+  if (mode === "room" && room){
+    try{ await room.fb.updateDoc(room.ref, patch); }
+    catch(e){ console.warn("[DL] room write failed", e); toast("Couldn't reach the room. Check your connection."); }
     return;
   }
-
-  S.airport = pickedAirport;
-  S.destPos = data.destPos || AIRPORTS[pickedAirport] || null;
-
-  const looksSim = data?.A?.icao24?.startsWith?.('sim') || data?.B?.icao24?.startsWith?.('sim') || data?.simulated;
-  if (looksSim) { showError("Only live flights allowed; retrying another airport."); return; }
-
-  S.dealt = { A:data.A, B:data.B };
-  S.racing = false;
-  S.chosen = null;
-  S.roundSeed = Math.floor(Math.random()*1e9);
-  S.pickedBy = {A:null, B:null};
-  S.odds = null;
-
-  // allow auto-fit until user interacts in this round
-  S._allowAutoFit = { A:true, B:true };
-
-  S.etaBaseline = {A:null, B:null};
-  S.etaBaselineTime = null;
-
-  S._resolving = false;
-  S._landed = {A:false, B:false};
-  S._animationRunning = false;
-
-  ['A','B'].forEach(k=>{
-    const f = S.dealt[k];
-    if (f?.pos?.lat != null && (f.pos.lng ?? f.pos.lon) != null){
-      anchorSegment(k, [f.pos.lat, (f.pos.lng ?? f.pos.lon)], f.etaMinutes, Date.now());
-    } else {
-      const g = guessPos(f);
-      anchorSegment(k, [g[0], g[1]], f.etaMinutes, Date.now());
-    }
-  });
-
-  updateHUD();
-  renderDealt();
-  const strong = autoAirportPill?.querySelector("strong");
-  if (strong) strong.textContent = S.airport;
-
-  setLog(`Found a race at ${S.airport}. Your turn! Pick flight A or B. Opponent gets the other one.`);
-  showBubble(S.turn, "My pick!");
-
-  if(roomRef){
-    try{
-      await window.firebaseUpdateDoc(roomRef, {
-        airport:S.airport, bet:S.bet, live:true,
-        dealt:S.dealt, destPos:S.destPos,
-        racing:false, chosen:null, roundSeed:S.roundSeed, lastWinner:null,
-        pickedBy:{A:null, B:null}, odds:null
-      });
-    }catch(e){ console.warn("[DL] room update(deal) failed:", e); }
-  }
-
-  updateTurnControls();
+  G = { ...G, ...patch };
+  saveSolo();
+  render();
 }
 
-async function start(choice){
-  if(!S.dealt || S.racing) return;
-  if(seat!=="K" && seat!=="C"){ showBubble("K","Join a seat to play!"); return; }
-  if(S.turn!==seat){ return; }
-
-  const {A,B} = S.dealt;
-  const etaShort = Math.min(A.etaMinutes, B.etaMinutes);
-  const etaLong  = Math.max(A.etaMinutes, B.etaMinutes);
-  const longFlight = A.etaMinutes > B.etaMinutes ? 'A' : 'B';
-  const multRaw = etaLong / etaShort;
-  const mult = clamp(multRaw, 1.1, 2.5);
-
-  S.odds = {A:1, B:1, long:longFlight, mult};
-  S.odds[longFlight] = mult;
-
-  S.chosen = choice;
-  S.racing = true;
-  S.raceStartTime = Date.now();
-
-  S.etaBaseline = { A: S.dealt.A.etaMinutes, B: S.dealt.B.etaMinutes };
-  S.etaBaselineTime = S.raceStartTime;
-  S._stableLeader = null; S._leaderLockUntil = 0; S._lastBannerUpdate = 0;
-
-  S.pickedBy.A = choice === 'A' ? S.turn : (S.turn === "K" ? "C" : "K");
-  S.pickedBy.B = choice === 'B' ? S.turn : (S.turn === "K" ? "C" : "K");
-
-  const myChoice = choice, oppChoice = choice === 'A' ? 'B' : 'A';
-  const turnPlayer = nameOf(S.turn);
-  const oppPlayer  = nameOf(S.turn === "K" ? "C" : "K");
-
-  if(choice === longFlight){ showBubble(S.turn, `Longshot pays ${mult.toFixed(2)}×`, 1600); }
-
-  setLog(`${turnPlayer} picks Flight ${myChoice}! ${oppPlayer} gets Flight ${oppChoice}. Racing for ${S.bet}${choice===longFlight ? ` (longshot pays ${mult.toFixed(2)}×)` : ""}!`);
-
-  if(roomRef){
-    try {
-      await window.firebaseUpdateDoc(roomRef, {
-        racing: true,
-        chosen: choice,
-        bet: S.bet,
-        raceStartTime: S.raceStartTime,
-        pickedBy: S.pickedBy,
-        odds: S.odds
-      });
-    } catch(e) {
-      console.warn("[DL] room update(start) failed:", e);
-    }
-  }
-
-  renderDealt(); 
-  startRaceAnimation();
-  updateTurnControls();
+/* =================== sprites + speech =================== */
+const sprite = { E:{ frame:0, talkUntil:0 }, K:{ frame:0, talkUntil:0 } };
+function say(seat, text, ms){
+  if (!text) return;
+  const el = $(seat === "E" ? "sayE" : "sayK");
+  el.textContent = text;
+  el.classList.remove("flip"); void el.offsetWidth; el.classList.add("flip");
+  sprite[seat].talkUntil = Date.now() + (ms || clamp(text.length*55, 1200, 3600));
+  banterState.lastSay = Date.now();
 }
-
-async function resolve(){
-  if (S._resolving) return;
-  S._resolving = true;
-
+function spriteTick(){
   const now = Date.now();
-  const baseTime = S.etaBaselineTime || S.raceStartTime || now;
-  const elapsedMinSinceBase = Math.max(0, (now - baseTime) / 60000);
-
-  const aLanded = !!S._landed.A;
-  const bLanded = !!S._landed.B;
-
-  let winner;
-  if (aLanded && !bLanded) winner = 'A';
-  else if (bLanded && !aLanded) winner = 'B';
-  else {
-    const remA = Math.max(0, (S.etaBaseline.A ?? 0) - elapsedMinSinceBase);
-    const remB = Math.max(0, (S.etaBaseline.B ?? 0) - elapsedMinSinceBase);
-    winner = remA <= remB ? 'A' : 'B';
-  }
-
-  const turnPlayer = S.turn;
-  const oppPlayer = S.turn === "K" ? "C" : "K";
-  const turnChoice = S.chosen;
-  const oppChoice = turnChoice === 'A' ? 'B' : 'A';
-
-  const turnWon = (turnChoice === winner);
-  const winnerSeat = turnWon ? turnPlayer : oppPlayer;
-  const loserSeat  = turnWon ? oppPlayer  : turnPlayer;
-
-  const isLongshotWin = S.odds && S.odds.long === winner &&
-                        ((turnWon && turnChoice === S.odds.long) || (!turnWon && oppChoice === S.odds.long));
-  const payout = Math.round(S.bet * (isLongshotWin ? (S.odds.mult || 1) : 1));
-
-  S.bank[winnerSeat] += payout;
-  S.bank[loserSeat]  -= payout;
-
-  const winnerName = nameOf(winnerSeat);
-  const loserName  = nameOf(loserSeat);
-  const bonusText  = isLongshotWin ? ` (longshot ×${(S.odds.mult||1).toFixed(2)})` : "";
-  setLog(`Flight ${winner} wins! ${winnerName} takes ${payout}${bonusText} from ${loserName}.`);
-
-  showKapow("WINNER!", {
-    subtitle: `${winnerName} +${fmtUSD(payout)}${isLongshotWin ? " · Longshot!" : ""}`,
-    palette: ["#2563EB","#FBBF24","#EF4444","#22C55E"]
-  });
-
-  try { showBubble(winnerSeat, "YES! Got it!", 1500); } catch {}
-  try { showBubble(loserSeat, "Damn!", 1200); } catch {}
-
-  try { talk(winnerSeat, true); byId(winnerSeat + "_mouth")?.classList.add("smile"); } catch {}
-  setTimeout(() => {
-    try { talk(winnerSeat, false); byId(winnerSeat + "_mouth")?.classList.remove("smile"); } catch {}
-  }, 1500);
-
-  try { byId(loserSeat + "_mouth")?.classList.add("frown"); eyes(loserSeat, "left"); } catch {}
-  setTimeout(() => {
-    try { eyes(loserSeat, "center"); byId(loserSeat + "_mouth")?.classList.remove("frown"); } catch {}
-  }, 1200);
-
-  updateHUD();
-  S.racing=false;
-  S.lastWinner = winner;
-  S.turn = (S.turn==="K"?"C":"K");
-  S.pickedBy = {A:null, B:null};
-  if (S._liveTimeoutId) { clearTimeout(S._liveTimeoutId); S._liveTimeoutId = null; }
-  if (S._liveIntervalId) { clearInterval(S._liveIntervalId); S._liveIntervalId = null; }
-  S._animationRunning = false;
-
-  const kChampion = S.bank.K >= 5000 && S.bank.C <= -5000;
-  const cChampion = S.bank.C >= 5000 && S.bank.K <= -5000;
-  if (kChampion || cChampion){
-    const champSeat = kChampion ? "K" : "C";
-    const champName = nameOf(champSeat);
-    showKapow("CHAMPION!", {
-      subtitle: `${champName} wins the match`,
-      palette: ["#F59E0B","#FDE047","#F97316","#84CC16"],
-      ms: 2000
-    });
-  }
-
-  if(roomRef){
-    try {
-      await window.firebaseUpdateDoc(roomRef, {
-        bank:S.bank, racing:false, chosen:null, lastWinner:winner, 
-        turn:S.turn, pickedBy:{A:null, B:null}, odds: null
-      });
-    } catch(e) {
-      console.warn("[DL] room update(resolve) failed:", e);
-    }
-  }
-
-  updateTurnControls();
-}
-
-/* =================== OPTIONAL: Manual seat claim buttons =================== */
-let _seatUI = { box:null, cajunBtn:null, kessBtn:null };
-function ensureSeatButtons(){
-  if (_seatUI.box) return _seatUI;
-
-  const box = document.createElement("div");
-  box.id = "seatActions";
-  box.style.cssText = `
-    position: fixed; bottom: 14px; left: 14px; z-index: 1000;
-    display: none; gap: 8px; align-items: center;
-    background: rgba(255,255,255,0.95); padding: 8px 10px; border-radius: 12px;
-    box-shadow: 0 6px 18px rgba(0,0,0,0.12); font-weight: 700;`;
-
-  const bCajun = document.createElement("button");
-  bCajun.textContent = "Join as Cajun";
-  bCajun.style.cssText = `
-    border: 0; padding: 8px 10px; border-radius: 10px;
-    cursor: pointer; font-weight: 700;`;
-  bCajun.addEventListener("click", ()=> claimSeat("K"));
-
-  const bKess = document.createElement("button");
-  bKess.textContent = "Join as Kessler";
-  bKess.style.cssText = `
-    border: 0; padding: 8px 10px; border-radius: 10px;
-    cursor: pointer; font-weight: 700;`;
-  bKess.addEventListener("click", ()=> claimSeat("C"));
-
-  box.appendChild(bCajun);
-  box.appendChild(bKess);
-  document.body.appendChild(box);
-
-  _seatUI = { box, cajunBtn: bCajun, kessBtn: bKess };
-  return _seatUI;
-}
-function refreshSeatButtons(){
-  const ui = ensureSeatButtons();
-  ui.box.style.display = (seat === "Solo") ? "flex" : "none";
-}
-function updateSeatButtonsDisable(seats, presence){
-  const ui = ensureSeatButtons();
-  if (seat !== "Solo"){ ui.box.style.display = "none"; return; }
-  const now = Date.now();
-  const kTaken = isValidPlayerId(seats.K) && !isSeatStale(seats, presence, 'K', now);
-  const cTaken = isValidPlayerId(seats.C) && !isSeatStale(seats, presence, 'C', now);
-  ui.cajunBtn.disabled = !!kTaken;
-  ui.kessBtn.disabled  = !!cTaken;
-  ui.cajunBtn.style.opacity = kTaken ? "0.5" : "1";
-  ui.kessBtn.style.opacity  = cTaken ? "0.5" : "1";
-}
-async function claimSeat(wantSeat) {
-  if (!roomRef) return;
-  const myId = getPlayerId();
-  try {
-    const result = await window.firebaseRunTransaction(db, async (tx) => {
-      const dSnap = await tx.get(roomRef);
-      const d = dSnap.data() || {};
-      const seats = {...(d.seats || { K:"", C:"" })};
-      const other = wantSeat === "K" ? "C" : "K";
-
-      // consider stale holders as free
-      const now = Date.now();
-      const wantFree  = !isValidPlayerId(seats[wantSeat]) || isSeatStale(seats, d.presence || {}, wantSeat, now);
-      const otherMine = seats[other] === myId;
-
-      // already mine?
-      if (seats[wantSeat] === myId) return wantSeat;
-
-      if (wantFree) {
-        if (otherMine) seats[other] = "";
-        seats[wantSeat] = myId;
-        tx.update(roomRef, { seats });
-        return wantSeat;
-      }
-      return "Solo";
-    });
-
-    if (result === "K" || result === "C") {
-      seat = result;
-      setSeatLabel(seat);
-      refreshSeatButtons();
-      updateTurnControls();
-      toast(`You are now ${nameOf(seat)}!`);
-      startPresenceHeartbeat();
-    } else {
-      toast("That seat is taken.");
-    }
-  } catch (e) {
-    console.error("[DL] Seat claim failed:", e);
-    showError("Seat claim failed.");
+  for (const s of ["E","K"]){
+    const el = $(s === "E" ? "spriteE" : "spriteK");
+    const talking = now < sprite[s].talkUntil;
+    const sheet = talking ? CAST[s].talk : CAST[s].idle;
+    if (el.dataset.sheet !== sheet){ el.style.backgroundImage = `url(${sheet})`; el.dataset.sheet = sheet; }
+    // talking flaps fast; idle mostly holds frame 0 with an occasional fidget
+    if (talking) sprite[s].frame = (sprite[s].frame + 1) % 4;
+    else sprite[s].frame = Math.random() < 0.06 ? 1 + Math.floor(Math.random()*3) : 0;
+    const size = el.offsetWidth || 96;
+    el.style.backgroundPosition = `-${sprite[s].frame*size}px 0`;
   }
 }
 
-/* =================== Events =================== */
-byId("A").addEventListener("click", ()=> start('A'));
-byId("B").addEventListener("click", ()=> start('B'));
-dealBtn.addEventListener("click", deal);
-
-resetBtn.addEventListener("click", async ()=>{
-  S.bank={K:0,C:0};
-  updateHUD();
-  setLog("Bank reset. First to +$5,000 (with opponent at -$5,000) wins!");
-  if(roomRef){
-    try {
-      await window.firebaseUpdateDoc(roomRef, {bank:S.bank});
-    } catch(e) {
-      console.warn("[DL] room update(reset)", e);
-    }
-  }
-});
-
-newRoomBtn.addEventListener("click", createRoom);
-copyBtn.addEventListener("click", copyInvite);
-
-/* =================== Room lifecycle =================== */
-async function ensureRoom(){
-  if(!db){ const ok = await initFirebase(); if(!ok) return null; }
-
-  const url = new URL(location.href);
-  roomId = url.searchParams.get("room");
-  if(!roomId) return null;
-
-  roomRef = window.firebaseDoc(db, "rooms", roomId);
-
-  const myId = getPlayerId();
-  const seatHint = getSeatHint();
-
-  // Get or create
-  let snap;
-  try{ snap = await window.firebaseGetDoc(roomRef); } 
-  catch(e){ console.error("[DL] room get failed:", e); showError("Failed to get room."); return null; }
-
-  if(!snap || !snap.exists()){
-    try{
-      await window.firebaseSetDoc(roomRef, {
-        createdAt: Date.now(),
-        seats: {K:"", C:""},
-        bank: {K:0, C:0},
-        airport:"JFK", bet:50, live:true,
-        dealt:null, destPos:null,
-        racing:false, turn:"K", chosen:null, roundSeed:null, lastWinner:null,
-        pickedBy: {A:null, B:null},
-        odds: null,
-        presence: {},
-        chat: []
-      });
-    }catch(e){ console.error("[DL] room create failed:", e); showError("Failed to create room."); return null; }
-  }
-
-  // Claim a seat if possible (honor staleness)
+/* =================== sound (tiny WebAudio chime, no files) =================== */
+let audio = null;
+function chime(kind="ding"){
   try{
-    const claim = await window.firebaseRunTransaction(db, async (tx)=>{
-      const dSnap = await tx.get(roomRef);
-      const d = dSnap.data() || {};
-      const seats = { ...(d.seats || {K:"", C:""}) };
-      const presence = d.presence || {};
-      const now = Date.now();
-
-      // Do I already own a seat?
-      if (seats.K === myId) return "K";
-      if (seats.C === myId) return "C";
-
-      const Kfree = !isValidPlayerId(seats.K) || isSeatStale(seats, presence, 'K', now);
-      const Cfree = !isValidPlayerId(seats.C) || isSeatStale(seats, presence, 'C', now);
-      let pick = "Solo";
-
-      if (Kfree && Cfree){
-        const pref = (seatHint === "K" || seatHint === "C") ? seatHint : "K";
-        seats[pref] = myId;
-        tx.update(roomRef, { seats });
-        pick = pref;
-      }else if (Kfree){
-        seats.K = myId; tx.update(roomRef, { seats }); pick = "K";
-      }else if (Cfree){
-        seats.C = myId; tx.update(roomRef, { seats }); pick = "C";
-      }else{
-        pick = "Solo";
-      }
-      return pick;
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const notes = kind === "win" ? [659, 784, 1047] : kind === "lose" ? [392, 330] : [784, 622];
+    notes.forEach((f,i)=>{
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = "sine"; o.frequency.value = f;
+      const t = audio.currentTime + i*0.28;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.18, t+0.02); g.gain.exponentialRampToValueAtTime(0.0001, t+0.9);
+      o.connect(g).connect(audio.destination); o.start(t); o.stop(t+1);
     });
-    seat = claim; 
-    setSeatLabel(seat); 
-    seatPill.title = `Room: ${roomId}`;
-    refreshSeatButtons();
-    updateTurnControls();
-    if (seat === "K" || seat === "C") startPresenceHeartbeat();
-  }catch(e){ console.error("[DL] seat claim failed:", e); showError("Failed to claim seat."); }
-
-  // Live listener
-  if (unsubRoom) unsubRoom();
-  unsubRoom = window.firebaseOnSnapshot(roomRef, (doc)=>{
-    const D = doc.data(); if(!D) return;
-
-    // If we lost our seat
-    const myIdNow = getPlayerId();
-    if (seat !== "Solo") {
-      if (seat === "K" && D.seats?.K !== myIdNow){ seat = "Solo"; setSeatLabel(seat); stopPresenceHeartbeat(); updateTurnControls(); }
-      if (seat === "C" && D.seats?.C !== myIdNow){ seat = "Solo"; setSeatLabel(seat); stopPresenceHeartbeat(); updateTurnControls(); }
-    }
-    updateSeatButtonsDisable(D.seats || {K:"", C:""}, D.presence || {});
-
-    // >>> Ready pill update (compact, non-crowding)
-    const both = updateReadyPill(D.seats || {K:"",C:""}, D.presence || {});
-    // Chat visibility + header hint
-    updateChatVisibility(both, D.seats || {K:"", C:""});
-    const chatStatus = document.getElementById('chatStatus');
-    if (chatStatus){
-      const now = Date.now();
-      const staleK = isSeatStale(D.seats, D.presence, 'K', now);
-      const staleC = isSeatStale(D.seats, D.presence, 'C', now);
-      chatStatus.textContent = both ? "Ready" : staleK && staleC ? "Both away" : staleK ? "Cajun away" : "Kessler away";
-      chatStatus.style.color = both ? "#16a34a" : "#f59e0b";
-    }
-
-    // Merge room state
-    const wasRacing = S.racing;
-    const oldChosen = S.chosen;
-    const oldRaceStartTime = S.raceStartTime;
-    const prevRoundSeed = S.roundSeed;      // <-- capture previous round
-    const prevAirport   = S.airport;        // <-- capture previous airport
-
-    S.bank = {...D.bank};
-    S.airport = D.airport;
-    S.bet = D.bet;
-    S.live = true;
-    S.dealt = D.dealt ? {...D.dealt} : null;
-    S.destPos = D.destPos || null;
-    S.racing = D.racing;
-    S.turn = D.turn;
-    S.chosen = D.chosen;
-    S.roundSeed = D.roundSeed;
-    S.lastWinner = D.lastWinner;
-    S.raceStartTime = D.raceStartTime || null;
-    S.pickedBy = D.pickedBy || {A:null, B:null};
-    S.odds = D.odds || null;
-
-    // Chat render
-    if (Array.isArray(D.chat)) {
-      renderChat(D.chat);
-    }
-
-    updateHUD();
-
-    // One-time fit on *new round* for ALL clients
-    if (S.dealt) {
-      const roundChanged = (D.roundSeed && D.roundSeed !== prevRoundSeed) ||
-                           (D.airport && D.airport !== prevAirport);
-      if (roundChanged) {
-        S._allowAutoFit = { A:true, B:true };   // unlock just for this render
-        renderDealt(/* noFit = */ false);       // perform a one-time fit
-      } else {
-        renderDealt(/* noFit = */ true);        // preserve user's current zoom
-      }
-    }
-
-    const raceJustStarted = S.racing && (!wasRacing || S.raceStartTime !== oldRaceStartTime);
-    const choiceChanged = S.racing && S.chosen !== oldChosen;
-    
-    if(raceJustStarted || choiceChanged){
-      S.etaBaseline = { A: S.dealt?.A?.etaMinutes ?? 0, B: S.dealt?.B?.etaMinutes ?? 0 };
-      S.etaBaselineTime = S.raceStartTime || Date.now();
-      S._stableLeader = null; 
-      S._leaderLockUntil = 0; 
-      S._lastBannerUpdate = 0;
-      S._landed = {A:false, B:false};
-      S._animationRunning = false;
-
-      ['A','B'].forEach(k=>{
-        const f = S.dealt[k];
-        if(f){
-          let startPos;
-          if (f?.pos?.lat != null && (f.pos.lng ?? f.pos.lon) != null){
-            startPos = [f.pos.lat, (f.pos.lng ?? f.pos.lon)];
-          } else {
-            startPos = guessPos(f);
-          }
-          anchorSegment(k, startPos, f.etaMinutes, S.raceStartTime || Date.now());
-        }
-      });
-      
-      const turnPlayer = nameOf(S.turn);
-      const oppPlayer  = nameOf(S.turn === "K" ? "C" : "K");
-      const oppChoice = S.chosen === 'A' ? 'B' : 'A';
-      setLog(`${turnPlayer} picked Flight ${S.chosen}! ${oppPlayer} gets Flight ${oppChoice}. Racing for $${S.bet}${S.odds && S.odds[S.odds.long] ? ` (longshot pays ${S.odds.mult.toFixed(2)}×)` : ""}!`);
-      startRaceAnimation();
-    }else if(S.racing && wasRacing){
-      if(!S._animationRunning) startRaceAnimation();
-    }else if(S.dealt && !S.racing){
-      if(S.turn === seat) setLog("Your turn! Pick flight A or B. Your opponent gets the other one.");
-      else setLog(`Waiting for ${nameOf(S.turn)} to pick a flight...`);
-    }else{
-      setLog("Deal flights to start.");
-    }
-
-    refreshSeatButtons();
-    updateTurnControls();
-  }, (err)=>{ console.error("[DL] room snapshot error:", err); showError("Lost connection. Reload the page."); });
-
-  return roomRef;
+  }catch{}
 }
+function moment(title, sub, ms=2600){
+  const el = document.createElement("div"); el.className = "moment";
+  el.innerHTML = `<div class="card"><h2>${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ""}</div>`;
+  document.body.appendChild(el); setTimeout(()=>el.remove(), ms);
+}
+
+/* =================== map =================== */
+let M = null;
+function initMap(){
+  const map = L.map("map", { zoomControl:true, attributionControl:true, worldCopyJump:true }).setView([39,-96], 4);
+  // Esri dark gray canvas: free, no key, attribution required
+  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 16, attribution:"Tiles &copy; Esri"
+  }).addTo(map);
+  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 16, opacity:.7
+  }).addTo(map);
+  const apt = L.marker([0,0], { icon: L.divIcon({ className:"apt-ico", html:"<div></div>", iconSize:[16,16], iconAnchor:[8,8] }), interactive:false }).addTo(map);
+  apt.bindTooltip("", { permanent:true, direction:"right", className:"apt-label", offset:[10,0] });
+  M = { map, apt, board:L.layerGroup().addTo(map), race:{}, userMoved:false, lastFitKey:"" };
+  map.on("dragstart", ()=>{ M.userMoved = true; });
+  map.getContainer().addEventListener("wheel", ()=>{ M.userMoved = true; }, { passive:true });
+  const Recenter = L.Control.extend({ onAdd(){ const b = L.DomUtil.create("button","btn"); b.textContent="Recenter"; b.style.cssText="padding:5px 9px;font-size:11px"; L.DomEvent.on(b,"click",(ev)=>{ L.DomEvent.stop(ev); M.userMoved=false; M.lastFitKey=""; fitMap(true); }); return b; } });
+  new Recenter({ position:"topright" }).addTo(map);
+}
+function planeIcon(color, track, small){
+  const sz = small ? 20 : 30;
+  return L.divIcon({
+    className:"plane-ico", iconSize:[sz,sz], iconAnchor:[sz/2,sz/2],
+    html:`<div style="transform:rotate(${Math.round(track||0)}deg);width:${sz}px;height:${sz}px"><svg viewBox="0 0 64 64" style="width:${sz}px;height:${sz}px"><path d="M32 3c2.2 0 3.6 2.6 3.6 6.5V24l22 13v5.5l-22-6.6v13.6l7 5.4V59L32 56l-10.6 3v-4.1l7-5.4V35.9l-22 6.6V37l22-13V9.5C28.4 5.6 29.8 3 32 3z" fill="${color}" stroke="#000" stroke-width="2" stroke-linejoin="round"/></svg></div>`
+  });
+}
+const SEAT_COLOR = { E:"#f2c14e", K:"#5fd3a6" };
+function airportLL(){ const a = G.board?.airport; return a ? [a.lat, a.lon] : null; }
+
+function fitMap(force){
+  if (!M || (M.userMoved && !force)) return;
+  const apt = airportLL(); if (!apt) return;
+  const pts = [apt];
+  if (G.phase === "racing" || G.phase === "done"){
+    for (const s of ["E","K"]){ const p = live[s] || G.picks[s]; if (p) pts.push([p.lat, p.lon]); }
+  } else {
+    (G.board?.flights || []).forEach(f=> pts.push([f.lat, f.lon]));
+  }
+  const key = G.phase + "|" + pts.length + "|" + (G.board?.updatedAt||0) + "|" + (G.race?.startedAt||0);
+  if (!force && key === M.lastFitKey) return;
+  M.lastFitKey = key;
+  M.map.fitBounds(L.latLngBounds(pts).pad(0.18), { animate:false, maxZoom:9 });
+}
+function drawBoardOnMap(){
+  if (!M) return;
+  const apt = airportLL();
+  if (apt){ M.apt.setLatLng(apt); M.apt.setTooltipContent(G.board.airport.iata); }
+  M.board.clearLayers();
+  if (G.phase === "racing" || G.phase === "done") return;
+  for (const f of (G.board?.flights || [])){
+    const owner = ["E","K"].find(s=> G.picks[s]?.hex === f.hex);
+    const color = owner ? SEAT_COLOR[owner] : "#8a7b68";
+    L.marker([f.lat, f.lon], { icon: planeIcon(color, f.track, !owner), interactive:false }).addTo(M.board);
+    if (owner && apt) L.polyline([[f.lat,f.lon], apt], { color, weight:2, dashArray:"4 6", opacity:.8 }).addTo(M.board);
+  }
+}
+function ensureRaceLayers(){
+  for (const s of ["E","K"]){
+    if (M.race[s]) continue;
+    const color = SEAT_COLOR[s];
+    M.race[s] = {
+      trail: L.polyline([], { color, weight:3, opacity:.9 }).addTo(M.map),
+      aim: L.polyline([], { color, weight:1.5, dashArray:"4 6", opacity:.6 }).addTo(M.map),
+      plane: L.marker([0,0], { icon: planeIcon(color, 0), interactive:false, zIndexOffset:1000 }).addTo(M.map),
+      lastTrack: null,
+    };
+  }
+}
+function clearRaceLayers(){
+  for (const s of ["E","K"]){ const R = M?.race[s]; if (R){ R.trail.remove(); R.aim.remove(); R.plane.remove(); } }
+  if (M) M.race = {};
+}
+
+/* =================== arrivals board =================== */
+async function loadBoard(iata, { auto=false } = {}){
+  const tryList = auto ? [iata, ...BUSY.filter(x=>x!==iata)] : [iata];
+  let best = null;   // auto mode wants 3+ flights, but settles for the best 2-flight board it saw
+  for (let i = 0; i < tryList.length && i < 6; i++){
+    const code = tryList[i];
+    setStatus(i === 0 ? `Checking the arrivals board at ${code}…` : `Slow night at ${tryList[i-1]}. Trying ${code}…`);
+    try{
+      const b = await getJSON(`${API}/board?airport=${code}`, 30000);
+      const n = (b.flights || []).length;
+      const board = { airport: b.airport, flights: b.flights, updatedAt: b.updatedAt || Date.now() };
+      if (n >= (auto ? 3 : 2)){ store.set("dl.airport", code); return board; }
+      if (n >= 2 && !best) best = board;
+    }catch(e){ console.warn("[DL] board", code, e.message); }
+  }
+  if (best) store.set("dl.airport", best.airport.iata);
+  return best;
+}
+
+async function newRound({ auto=false, airport } = {}){
+  stopPolling();
+  const code = airport || G.airport || "JFK";
+  live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 };
+  if (M) clearRaceLayers();
+  await commit({ phase:"loading", airport:code, picks:{E:null,K:null}, odds:null, race:null, result:null });
+  const board = await loadBoard(code, { auto });
+  if (!board){
+    await commit({ phase:"picking", board:{ airport: G.board?.airport || null, flights:[], updatedAt:Date.now() } });
+    setStatus(`Not enough verified arrivals at ${code} right now. Pick another lounge.`);
+    return;
+  }
+  await commit({ phase:"picking", airport: board.airport.iata, board });
+}
+
+/* Whose pick is it right now? First the turn-holder, then the other seat */
+function picker(){
+  if (G.phase !== "picking") return null;
+  if (!G.picks[G.turn]) return G.turn;
+  if (!G.picks[opp(G.turn)]) return opp(G.turn);
+  return null;
+}
+function isMine(seat){ return mode === "solo" ? seat === "K" : seat === mySeat; }
+
+async function choose(seat, flight){
+  if (picker() !== seat) return;
+  if (["E","K"].some(s=> G.picks[s]?.hex === flight.hex)) return;
+  const picks = { ...G.picks, [seat]: flight };
+  const fav = (G.board.flights[0]?.hex === flight.hex);
+  say(seat, line(seat, fav ? "pickFav" : "pickDog", { f: flight.flight, c: flight.origin?.city }));
+  if (picks.E && picks.K){
+    await commit({ picks, phase:"line", odds:null });
+  } else {
+    await commit({ picks });
+  }
+}
+
+/* =================== odds =================== */
+function normCdf(x){ // Abramowitz-Stegun
+  const t = 1/(1+0.2316419*Math.abs(x));
+  const d = 0.3989423*Math.exp(-x*x/2);
+  const p = d*t*(0.3193815+t*(-0.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));
+  return x > 0 ? 1-p : p;
+}
+/* Est ETAs are rough (holding, runway flow, vectors), so the underdog gets fair odds */
+function makeOdds(etaE, etaK){
+  const fav = etaE <= etaK ? "E" : "K";
+  const gap = Math.abs(etaE - etaK);
+  const sig = Math.hypot(1.4 + 0.13*etaE, 1.4 + 0.13*etaK);
+  const pFav = clamp(normCdf(gap/sig), 0.5, 0.88);
+  const mult = clamp(Math.round(((pFav)/(1-pFav))*10)/10, 1, 8);
+  return { fav, mult, pFav: Math.round(pFav*100), eta:{ E:etaE, K:etaK } };
+}
+async function trackNow(){
+  const hexes = ["E","K"].map(s=> G.picks[s]?.hex).filter(Boolean);
+  const d = await getJSON(`${API}/track?airport=${G.board.airport.iata}&hex=${hexes.join(",")}`, 20000);
+  const out = {};
+  for (const s of ["E","K"]){
+    const p = d.planes.find(x=> x.hex === G.picks[s]?.hex);
+    out[s] = p || { found:false };
+  }
+  return out;
+}
+/* Only the seat that controls the line (turn-holder, or anyone in solo) recomputes it */
+let lineBusy = false;
+async function refreshLine(){
+  if (G.phase !== "line" || lineBusy) return;
+  if (mode === "room" && mySeat !== G.turn) return;
+  lineBusy = true;
+  try{ await refreshLineInner(); } finally { lineBusy = false; }
+}
+async function refreshLineInner(){
+  let t;
+  try{ t = await trackNow(); }catch{ t = null; }
+  if (G.phase !== "line") return;
+  const picks = { ...G.picks };
+  for (const s of ["E","K"]){
+    const p = t?.[s];
+    if (t && (!p.found && !p.feedDown || p.landed)){
+      // plane vanished or already landed while we chatted: that pick goes back on the board
+      say(s, s === "E" ? "Hold on, my bird's gone off the board. Lemme pick again." : "Wait, where'd my plane go? I'm picking again.");
+      await commit({ phase:"picking", picks:{ ...picks, [s]: null } });
+      return;
+    }
+    if (p?.found) picks[s] = { ...picks[s], lat:p.lat, lon:p.lon, alt:p.alt, gs:p.gs, track:p.track, distNm:p.distNm, etaMin:p.etaMin };
+  }
+  const odds = makeOdds(picks.E.etaMin, picks.K.etaMin);
+  const maxBet = maxBetFor(odds);
+  await commit({ picks, odds, bet: clamp(G.bet || 100, Math.min(25, maxBet), maxBet) });
+}
+function maxBetFor(odds){
+  const dog = opp(odds.fav);
+  return Math.max(0, Math.floor(Math.min(G.bank[dog], G.bank[odds.fav]/odds.mult)));
+}
+
+/* =================== race =================== */
+async function shake(){
+  if (G.phase !== "line" || !G.odds) return;
+  const startDist = { E: G.picks.E.distNm, K: G.picks.K.distNm };
+  say("E", line("E","line")); setTimeout(()=> say("K", line("K","line")), 900);
+  await commit({ phase:"racing", race:{ startedAt: Date.now(), startDist }, result:null });
+}
+
+function startPolling(){
+  if (pollTimer) return;
+  const run = async ()=>{
+    if (G.phase !== "racing"){ stopPolling(); return; }
+    try{ await pollRace(); }catch(e){ console.warn("[DL] poll", e.message); $("radarSub").textContent = "feed hiccup, retrying"; }
+  };
+  run();
+  pollTimer = setInterval(run, POLL_MS);
+}
+function stopPolling(){ if (pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
+
+async function pollRace(){
+  const t = await trackNow();
+  const now = Date.now();
+  $("radarSub").textContent = "live ADS-B · updated " + new Date().toLocaleTimeString([], { hour:"numeric", minute:"2-digit", second:"2-digit" });
+  const status = {};
+  for (const s of ["E","K"]){
+    const p = t[s];
+    if (p.found){
+      live[s] = { ...p, at: now - (p.seen||0)*1000 };
+      missSince[s] = null; missCount[s] = 0;
+      if (p.landed) status[s] = { landed:true, at: live[s].at, gs: p.gs };
+      else if (p.distNm > (G.race.startDist[s] || 0) + 80) status[s] = { lost:true, why:"diverted" };
+    } else if (!p.feedDown){
+      missSince[s] = missSince[s] || now;
+      missCount[s]++;
+      const last = live[s];
+      // Plenty of runways sit below radio coverage: vanishing low and close in, and staying gone, counts as a landing
+      if (last && last.agl < 1000 && last.distNm < 6 && missCount[s] >= 3 && now - missSince[s] > 25_000) status[s] = { landed:true, at:last.at, gs: last.gs, inferred:true };
+      else if (now - missSince[s] > LOST_MS) status[s] = { lost:true, why:"off radar" };
+    }
+  }
+  banter(now);
+
+  const landed = ["E","K"].filter(s=> status[s]?.landed);
+  const lost = ["E","K"].filter(s=> status[s]?.lost);
+  let winner = null, reason = "";
+  if (landed.length === 2){
+    // same poll: earlier fix wins, then whoever has rolled out slower (touched down first)
+    const [a,b] = ["E","K"];
+    const dt = status[a].at - status[b].at;
+    winner = Math.abs(dt) > 3000 ? (dt < 0 ? a : b) : ((status[a].gs||0) <= (status[b].gs||0) ? a : b);
+    reason = "photo finish";
+  } else if (landed.length === 1){
+    winner = landed[0]; reason = status[winner].inferred ? "touched down (dropped off radar on short final)" : "touched down";
+  } else if (lost.length === 2){
+    winner = null; reason = "both planes went off radar. Push.";
+  } else if (lost.length === 1){
+    winner = opp(lost[0]); reason = `${G.picks[lost[0]].flight} ${status[lost[0]].why}. Forfeit.`;
+  } else if ((now - G.race.startedAt)/60000 > RACE_TIMEOUT_MIN){
+    winner = null; reason = "neither one landed in time. Push.";
+  }
+  if (winner !== null || reason) await settle(winner, reason);
+}
+
+async function settle(winner, reason){
+  const apply = (D)=>{
+    if (D.phase !== "racing" || D.result) return null;
+    const bank = { ...D.bank };
+    let payout = 0;
+    if (winner){
+      const loser = opp(winner);
+      payout = winner === D.odds.fav ? D.bet : Math.round(D.bet * D.odds.mult);
+      payout = Math.min(payout, bank[loser]);
+      bank[winner] += payout; bank[loser] -= payout;
+    }
+    const over = bank.E <= 0 || bank.K <= 0;
+    const patch = { bank, phase: over ? "over" : "done", result:{ winner, payout, reason, at: Date.now() }, turn: opp(D.turn) };
+    if (mode === "solo"){
+      const st = { ...D.stats };
+      if (winner === "K"){ st.w++; st.best = Math.max(st.best, payout); } else if (winner === "E") st.l++;
+      patch.stats = st;
+    }
+    return patch;
+  };
+  stopPolling();
+  if (mode === "room" && room){
+    try{
+      await room.fb.runTransaction(room.fb.db, async (tx)=>{
+        const snap = await tx.get(room.ref);
+        const patch = apply(snap.data());
+        if (patch) tx.update(room.ref, patch);
+      });
+    }catch(e){ console.warn("[DL] settle tx", e); startPolling(); }
+  } else {
+    const patch = apply(G);
+    if (patch) await commit(patch);
+  }
+}
+
+/* Called whenever a new result appears (solo or via snapshot) */
+let lastResultAt = 0;
+function celebrate(){
+  const r = G.result; if (!r || r.at === lastResultAt) return;
+  lastResultAt = r.at;
+  if (!r.winner){ moment("PUSH", r.reason); say("E", "Well, that's a wash."); say("K", "Nobody wins! That's the worst outcome!"); return; }
+  const w = r.winner, l = opp(w), fl = G.picks[w];
+  const mine = isMine(w);
+  chime(mine ? "win" : (mode === "solo" || mySeat ? "lose" : "ding"));
+  moment(`${fl?.flight || "Flight"} LANDS`, `${CAST[w].name} wins ${money(r.payout)}`);
+  say(w, line(w, "win")); setTimeout(()=> say(l, line(l, "lose")), 1400);
+  if (G.phase === "over"){
+    const broke = G.bank.E <= 0 ? "E" : "K";
+    setTimeout(()=>{
+      moment(broke === "E" ? "YOU BEAT THE TEXAN" : "CLEANED OUT", broke === "E" ? "Earl's money clip is empty." : "Earl buys you a ginger ale.", 3600);
+      say(broke, line(broke, "broke")); setTimeout(()=> say(opp(broke), line(opp(broke), "champ")), 1500);
+    }, 2800);
+  }
+}
+
+/* Live commentary from real data: lead changes, final approach, holding */
+function flightPhase(s, now=Date.now()){
+  const p = live[s]; if (!p) return G.result ? "" : "ACQUIRING";
+  if (G.result?.winner === s || p.landed) return "LANDED";
+  if (missSince[s]) return "NO SIGNAL";
+  const toApt = bearing(p.lat, p.lon, G.board.airport.lat, G.board.airport.lon);
+  if (p.distNm > 10 && angleDiff(toApt, p.track) > 100) return "HOLDING / VECTORS";
+  if (p.distNm < 10 && p.agl < 4000) return "FINAL APPROACH";
+  if (p.distNm < 35 || p.agl < 10000) return "APPROACH";
+  if ((p.baroRate||0) < -600 || p.agl < 25000) return "DESCENDING";
+  return "CRUISE";
+}
+function liveEta(s){
+  const p = live[s]; if (!p) return G.picks[s]?.etaMin ?? NaN;
+  if (p.landed) return 0;
+  const [la, lo] = project(p);
+  const a = G.board.airport;
+  return estEta(nm(la, lo, a.lat, a.lon), p.gs);
+}
+function banter(now){
+  if (!live.E || !live.K) return;
+  const leader = liveEta("E") <= liveEta("K") ? "E" : "K";
+  if (banterState.leader && leader !== banterState.leader && now - banterState.lastSay > 4000){
+    say(leader, line(leader, "lead")); setTimeout(()=> say(opp(leader), line(opp(leader), "trail")), 1600);
+  }
+  banterState.leader = leader;
+  for (const s of ["E","K"]){
+    const ph = flightPhase(s);
+    if (ph !== banterState.phase[s]){
+      if (ph === "FINAL APPROACH") say(s, line(s, "final"));
+      if (ph === "HOLDING / VECTORS") say(s, line(s, "holding"));
+      banterState.phase[s] = ph;
+    }
+  }
+}
+
+/* =================== Earl's brain (solo only) =================== */
+function earlThink(){
+  clearTimeout(earlTimer);
+  if (mode !== "solo") return;
+  if (picker() === "E"){
+    earlTimer = setTimeout(()=>{
+      if (picker() !== "E") return;
+      const open = G.board.flights.filter(f=> f.hex !== G.picks.K?.hex);
+      if (!open.length) return;
+      let choice;
+      const r = Math.random();
+      if (!G.picks.K){       // Earl picks first: usually the favorite, sometimes a hunch
+        choice = r < 0.6 ? open[0] : r < 0.85 ? (open[1] || open[0]) : pick1(open.slice(0, 5));
+      } else {               // Earl answers your pick: shadow it with something close, or grab the favorite
+        const yours = G.picks.K.etaMin;
+        const close = open.filter(f=> Math.abs(f.etaMin - yours) < 4);
+        choice = (open[0].etaMin < yours && r < 0.75) ? open[0] : (close.length && r < 0.8 ? pick1(close) : open[0]);
+      }
+      choose("E", choice);
+    }, 1400 + Math.random()*1400);
+  }
+}
+
+/* =================== rendering =================== */
+function setStatus(t){ $("status").textContent = t; }
+function render(){
+  // header + bankrolls
+  const sel = $("airportSel");
+  if (sel.value !== G.airport) sel.value = G.airport;
+  const canSwitch = (G.phase === "picking" && !G.picks.E && !G.picks.K) || G.phase === "done" || G.phase === "over";
+  sel.disabled = !canSwitch || (mode === "room" && !mySeat);
+  $("bankE").textContent = money(G.bank.E);
+  $("bankK").textContent = money(G.bank.K);
+  $("bankE").style.color = G.bank.E < (mode==="solo"?SOLO_START.E:ROOM_START.E) ? "var(--bad)" : "var(--good)";
+  $("bankK").style.color = G.bank.K < (mode==="solo"?SOLO_START.K:ROOM_START.K) ? "var(--bad)" : "var(--good)";
+  if (mode === "solo"){ $("tagE").textContent = "the Texan"; $("tagK").textContent = `you · ${G.stats.w}-${G.stats.l}`; }
+  else { $("tagE").textContent = mySeat === "E" ? "you" : "friend"; $("tagK").textContent = mySeat === "K" ? "you" : "friend"; }
+  const who = picker();
+  $("guyE").classList.toggle("turn", who === "E" || (G.phase === "line" && G.turn === "E" && mode === "room"));
+  $("guyK").classList.toggle("turn", who === "K" || (G.phase === "line" && (mode === "solo" || G.turn === "K")));
+
+  renderStatus(); renderBoard(); renderAction(); renderLanes();
+  drawBoardOnMap(); fitMap(false);
+  if (G.phase === "racing") startPolling();
+  if (G.phase === "line" && !G.odds) refreshLine();
+  earlThink();
+  celebrate();
+}
+
+function renderStatus(){
+  const n = (s)=> CAST[s].name;
+  const who = picker();
+  switch (G.phase){
+    case "loading": return;
+    case "picking":
+      if (!G.board?.flights?.length) return;
+      if (who && isMine(who)) setStatus(G.picks[opp(who)] ? `Your pick. ${n(opp(who))} has ${G.picks[opp(who)].flight}. Which plane beats it?` : "Your pick. Which plane lands first?");
+      else if (who) setStatus(mode === "solo" ? "Earl's studying the board…" : `Waiting on ${n(who)} to pick…`);
+      return;
+    case "line": return setStatus(G.odds ? "Set the stakes and shake on it." : "Getting a fresh fix on both planes…");
+    case "racing": return setStatus(`Riding ${money(G.bet)}. First wheels on the ground at ${G.board.airport.iata} wins.`);
+    case "done":
+    case "over": {
+      const r = G.result; if (!r) return;
+      setStatus(r.winner ? `${G.picks[r.winner]?.flight} ${r.reason}. ${n(r.winner)} +${money(r.payout)}.` : `Push: ${r.reason}`);
+      return;
+    }
+  }
+}
+
+function renderBoard(){
+  const b = G.board, el = $("board");
+  const apt = b?.airport;
+  $("boardTitle").textContent = apt ? `ARRIVALS · ${apt.iata}` : "ARRIVALS";
+  $("boardSub").textContent = apt ? `${apt.city} · inbound now, routes verified` : "";
+  if (G.phase === "loading"){ el.innerHTML = `<div class="empty">Flipping the board…</div>`; return; }
+  if (!b?.flights?.length){ el.innerHTML = `<div class="empty">No verified arrivals in range right now.<br>Try a busier lounge.</div>`; return; }
+  const who = picker();
+  const myPick = who && isMine(who);
+  const showRace = G.phase === "racing" || G.phase === "done" || G.phase === "over" || G.phase === "line";
+  const rows = b.flights.map((f,i)=>{
+    const owner = ["E","K"].find(s=> G.picks[s]?.hex === f.hex);
+    const cls = ["row"];
+    if (owner) cls.push("pick-"+owner);
+    else if (showRace) cls.push("dimmed");
+    const disabled = !myPick || !!owner;
+    const city = f.origin?.city || f.origin?.iata || "?";
+    return `<button class="${cls.join(" ")}" data-hex="${esc(f.hex)}" ${disabled?"disabled":""} style="animation-delay:${i*45}ms">
+      <span>${esc(f.flight)}</span>
+      <span class="city">${esc(city.toUpperCase())}<small>${esc(f.airline || f.callsign)}${f.origin?.iata ? " · "+esc(f.origin.iata) : ""}</small></span>
+      <span class="typ">${esc(f.type || "")}</span>
+      <span class="num">${f.distNm}nm</span>
+      <span class="num eta">${fmtClock(f.etaMin)}</span>
+      ${owner ? `<span class="badge ${owner}">${esc(CAST[owner].name.toUpperCase())}</span>` : ""}
+    </button>`;
+  }).join("");
+  const key = (b.updatedAt||0) + "|" + G.phase + "|" + (G.picks.E?.hex||"") + (G.picks.K?.hex||"") + "|" + who + "|" + mySeat;
+  if (el.dataset.key === key) return;
+  const fresh = el.dataset.board !== String(b.updatedAt);
+  el.dataset.key = key; el.dataset.board = String(b.updatedAt);
+  el.innerHTML = `<div class="row head"><span>FLIGHT</span><span>FROM</span><span class="typ">TYPE</span><span class="num">DIST</span><span class="num">EST</span></div>` + rows;
+  if (fresh) el.querySelectorAll(".row:not(.head)").forEach(r=> r.classList.add("flip"));
+  el.querySelectorAll("button.row").forEach(btn=> btn.addEventListener("click", ()=>{
+    const f = b.flights.find(x=> x.hex === btn.dataset.hex);
+    const s = picker(); if (f && s && isMine(s)) choose(s, f);
+  }));
+}
+
+function renderAction(){
+  const el = $("action");
+  const n = (s)=> CAST[s].name;
+  if (G.phase === "line"){
+    if (!G.odds){ el.innerHTML = `<span class="line">Radioing the tower for a fresh fix…</span>`; return; }
+    const o = G.odds, dog = opp(o.fav);
+    const controls = mode === "solo" || mySeat === G.turn;
+    const maxBet = maxBetFor(o);
+    const chips = CHIPS.filter(v=> v <= maxBet);
+    const allIn = maxBet > 0 && !CHIPS.includes(maxBet) ? maxBet : null;
+    el.innerHTML = `
+      <div class="line">
+        <b>${esc(G.picks[o.fav].flight)}</b> (${n(o.fav)}) is favored, est ${fmtClock(o.eta[o.fav])} vs ${fmtClock(o.eta[dog])}. Board says ${o.pFav}%.<br>
+        ${n(o.fav)} wins: collects 1×. ${n(dog)} wins: collects <b>${o.mult.toFixed(1)}×</b>.
+      </div>
+      ${controls ? `<div class="bet">
+        ${chips.map(v=>`<button class="chipbtn ${G.bet===v?"on":""}" data-v="${v}">${v}</button>`).join("")}
+        ${allIn ? `<button class="btn ${G.bet===allIn?"primary":""}" data-v="${allIn}">ALL IN ${money(allIn)}</button>` : ""}
+        <button class="btn primary" id="shakeBtn" ${G.bet>0 && G.bet<=maxBet ? "" : "disabled"}>Shake on ${money(G.bet)}</button>
+      </div>` : `<span class="line">${n(G.turn)} is setting the stakes…</span>`}`;
+    el.querySelectorAll("[data-v]").forEach(b=> b.addEventListener("click", ()=> commit({ bet:Number(b.dataset.v) })));
+    $("shakeBtn")?.addEventListener("click", shake);
+    return;
+  }
+  if (G.phase === "racing"){
+    const o = G.odds, dog = opp(o.fav);
+    el.innerHTML = `<span class="line">${money(G.bet)} on it. ${n(o.fav)} collects ${money(G.bet)} · ${n(dog)} collects <b>${money(Math.round(G.bet*o.mult))}</b></span>`;
+    return;
+  }
+  if (G.phase === "done" || G.phase === "over"){
+    const canNext = mode === "solo" || !!mySeat;
+    const over = G.phase === "over";
+    el.innerHTML = `<span class="line">${over ? "That's the match." : `Next round: ${n(G.turn)} picks first.`}</span>
+      ${canNext ? `<button class="btn primary" id="nextBtn">${over ? "New match" : "Next round"}</button>` : ""}`;
+    $("nextBtn")?.addEventListener("click", async ()=>{
+      if (over) await commit({ bank:{ ...(mode==="solo"?SOLO_START:ROOM_START) }, turn:"K" });
+      newRound();
+    });
+    return;
+  }
+  if (G.phase === "picking" && !G.board?.flights?.length){
+    el.innerHTML = `<span class="line">Real flights only, so some lounges go quiet.</span><button class="btn primary" id="busyBtn">Find a busy lounge</button>`;
+    $("busyBtn").addEventListener("click", ()=> newRound({ auto:true, airport: BUSY.find(x=>x!==G.airport) }));
+    return;
+  }
+  el.innerHTML = "";
+}
+
+function renderLanes(){
+  const el = $("lanes");
+  if (!["racing","done","over"].includes(G.phase) || !G.picks.E || !G.picks.K){ el.innerHTML = ""; return; }
+  if (!el.dataset.built || el.dataset.race !== String(G.race?.startedAt)){
+    el.innerHTML = ["E","K"].map(s=>{
+      const f = G.picks[s];
+      return `<div class="lane ${s}" id="lane${s}">
+        <div class="top"><span class="w">${esc(CAST[s].name)}</span><span>${esc(f.type || "")}</span></div>
+        <div class="fl">${esc(f.flight)}</div>
+        <div class="from">${esc(f.airline || "")} · from ${esc(f.origin?.city || "?")}</div>
+        <div class="stats">
+          <div class="stat"><span>ALT FT</span><b id="alt${s}">--</b></div>
+          <div class="stat"><span>DIST NM</span><b id="dist${s}">--</b></div>
+          <div class="stat"><span>EST</span><b id="eta${s}">--</b></div>
+        </div>
+        <div class="phase" id="ph${s}">ACQUIRING</div>
+        <div class="bar"><i id="bar${s}"></i></div>
+      </div>`;
+    }).join("");
+    el.dataset.built = "1"; el.dataset.race = String(G.race?.startedAt);
+  }
+  for (const s of ["E","K"]) $("lane"+s)?.classList.toggle("won", G.result?.winner === s);
+}
+
+/* 1 Hz: lanes + plane positions between real fixes */
+function raceTick(){
+  if (!M || !["racing","done","over"].includes(G.phase) || !G.board?.airport) return;
+  ensureRaceLayers();
+  const a = G.board.airport, apt = [a.lat, a.lon];
+  for (const s of ["E","K"]){
+    const p = live[s] || (G.picks[s] && { ...G.picks[s], at: Date.now(), agl: G.picks[s].alt });
+    if (!p) continue;
+    const landed = G.result?.winner === s || p.landed;
+    const pos = landed ? [p.lat, p.lon] : project(p);
+    const R = M.race[s];
+    R.plane.setLatLng(pos);
+    if (R.lastTrack !== Math.round(p.track)){ R.plane.setIcon(planeIcon(SEAT_COLOR[s], p.track)); R.lastTrack = Math.round(p.track); }
+    if (live[s]){
+      const pts = R.trail.getLatLngs();
+      const last = pts[pts.length-1];
+      if (!last || last.lat !== live[s].lat || last.lng !== live[s].lon) R.trail.addLatLng([live[s].lat, live[s].lon]);
+    }
+    R.aim.setLatLngs(landed ? [] : [pos, apt]);
+
+    const dist = landed ? 0 : nm(pos[0], pos[1], a.lat, a.lon);
+    const eta = landed ? 0 : estEta(dist, p.gs);
+    const alt = $("alt"+s); if (!alt) continue;
+    const ft = landed ? 0 : Math.max(0, Math.round(p.agl ?? p.alt));
+    alt.textContent = ft >= 1000 ? (Math.round(ft/100)*100).toLocaleString() : String(ft);
+    $("dist"+s).textContent = dist.toFixed(dist < 10 ? 1 : 0);
+    $("eta"+s).textContent = landed ? "DOWN" : fmtClock(eta);
+    $("ph"+s).textContent = landed ? "LANDED" : flightPhase(s);
+    const sd = G.race?.startDist?.[s] || G.picks[s].distNm || 1;
+    $("bar"+s).style.width = (landed ? 100 : clamp((1 - dist/sd)*100, 0, 99)) + "%";
+  }
+  if (G.phase === "racing" && !M.userMoved && Date.now() % 30000 < 1000) { M.lastFitKey=""; fitMap(false); }
+}
+
+/* =================== rooms (Firestore, loaded only when used) =================== */
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyDeL3u1VfeXIE6-_XNvT9EHmcmorVb-Pvk",
+  authDomain: "diplomats-lounge.firebaseapp.com",
+  projectId: "diplomats-lounge",
+  storageBucket: "diplomats-lounge.firebasestorage.app",
+  messagingSenderId: "358973240719",
+  appId: "1:358973240719:web:fa24ea1f6234af10f987fa"
+};
+async function loadFirebase(){
+  const [{ initializeApp }, fs] = await Promise.all([
+    import("https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js"),
+    import("https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore.js"),
+  ]);
+  const app = initializeApp(FIREBASE_CONFIG);
+  const db = fs.getFirestore(app);
+  return { db, doc: fs.doc, getDoc: fs.getDoc, setDoc: fs.setDoc, updateDoc: fs.updateDoc, onSnapshot: fs.onSnapshot,
+    runTransaction: (db, fn)=> fs.runTransaction(db, fn) };
+}
+function playerId(){
+  let id = store.get("dl.pid");
+  if (!id){ id = "p_" + Math.random().toString(36).slice(2,10) + Date.now().toString(36); store.set("dl.pid", id); }
+  return id;
+}
+const roomCode = ()=> Array.from({length:5}, ()=> "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.floor(Math.random()*32)]).join("");
 
 async function createRoom(){
-  if(!db){ const ok = await initFirebase(); if(!ok){ alert("Cannot create room."); return; } }
+  const id = roomCode();
+  const u = new URL(location.href); u.searchParams.set("room", id); u.searchParams.set("seat", "K");
+  history.replaceState(null, "", u);
+  await joinRoom(id, "K", true);
+  if (room) copyInvite();
+}
+async function joinRoom(id, hint, creating=false){
+  let fb;
+  try{ fb = await loadFirebase(); }catch(e){ return roomFailed("Couldn't load multiplayer. Playing Earl instead."); }
+  const ref = fb.doc(fb.db, "rooms", id);
+  const me = playerId();
   try{
-    const id = randomCode(6);
-    const newRoomRef = window.firebaseDoc(db, "rooms", id);
-    await window.firebaseSetDoc(newRoomRef, {
-      createdAt: Date.now(),
-      seats: {K:"", C:""},
-      bank: {K:0, C:0},
-      airport:"JFK", bet:50, live:true,
-      dealt:null, destPos:null,
-      racing:false, turn:"K", chosen:null, roundSeed:null, lastWinner:null,
-      pickedBy: {A:null, B:null},
-      odds: null,
-      presence: {},
-      chat: []
+    const snap = await fb.getDoc(ref);
+    if (!snap.exists() || snap.data()?.v !== 2){
+      const base = freshState("room");
+      base.airport = G.airport;
+      await fb.setDoc(ref, { ...base, createdAt: Date.now(), seats:{ E:"", K:"" } });
+    }
+    mySeat = await fb.runTransaction(fb.db, async (tx)=>{
+      const d = (await tx.get(ref)).data();
+      const seats = { ...d.seats };
+      if (seats.E === me) return "E";
+      if (seats.K === me) return "K";
+      const want = hint === "E" || hint === "K" ? hint : (!seats.K ? "K" : "E");
+      const seat = !seats[want] ? want : (!seats[opp(want)] ? opp(want) : null);
+      if (seat){ seats[seat] = me; tx.update(ref, { seats }); }
+      return seat;
     });
-    const u = new URL(currentUrlWithRoom(id));
-    u.searchParams.set("seat","K");
-    history.replaceState(null, "", u.toString());
-    toast(`Room created: ${id}`);
-    await ensureRoom();
-  }catch(e){ console.error("[DL] createRoom error:", e); showError("Failed to create room."); }
+  }catch(e){
+    console.error("[DL] room join", e);
+    return roomFailed("That room didn't open. Playing Earl instead.");
+  }
+  stopPolling(); clearTimeout(earlTimer);
+  if (room?.unsub) room.unsub();
+  mode = "room";
+  room = { id, ref, fb, unsub:null, seats:{} };
+  live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 };
+  if (M) clearRaceLayers();
+  $("roomBar").classList.add("on");
+  $("modeChip").innerHTML = `room <b>${esc(id)}</b>`;
+  $("friendBtn").style.display = "none";
+  $("taunts").innerHTML = mySeat ? TAUNTS.map(t=>`<button>${esc(t)}</button>`).join("") : "";
+  $("taunts").querySelectorAll("button").forEach(b=> b.addEventListener("click", ()=> commit({ say:{ seat:mySeat, text:b.textContent, ts:Date.now() } })));
+
+  let lastSayTs = 0, first = true;
+  room.unsub = fb.onSnapshot(ref, (snap)=>{
+    const d = snap.data(); if (!d) return;
+    room.seats = d.seats || {};
+    const prevStart = G.race?.startedAt;
+    G = { ...freshState("room"), ...d };
+    if (G.race?.startedAt !== prevStart){ live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 }; if (M) clearRaceLayers(); }
+    if (first){ lastResultAt = G.result?.at || 0; }  // don't replay an old celebration on join
+    if (d.say && d.say.ts > lastSayTs){ if (!first) say(d.say.seat, d.say.text); lastSayTs = d.say.ts; }
+    const both = room.seats.E && room.seats.K;
+    $("roomText").textContent = mySeat ? `You're ${CAST[mySeat].name}. ${both ? "Both seats filled." : "Waiting for your friend to join…"}` : "Both seats are taken, you're watching.";
+    render();
+    // first visitor with an empty room deals the first board
+    if (first && mySeat === G.turn && (!G.board || G.phase === "loading")) newRound({ auto:true, airport:G.airport });
+    if (first && creating){ say("E", "A friend, huh? Fine. Sit down, both of you."); }
+    first = false;
+  }, (err)=>{ console.error("[DL] snapshot", err); toast("Lost the room connection. Reload to rejoin."); });
+}
+function roomFailed(msg){
+  toast(msg, 4500);
+  const u = new URL(location.href); u.searchParams.delete("room"); u.searchParams.delete("seat");
+  history.replaceState(null, "", u);
+  if (mode === "solo" && G.phase === "loading" && !G.board) bootSolo();
+}
+function copyInvite(){
+  if (!room) return;
+  const u = new URL(location.href); u.search = ""; u.searchParams.set("room", room.id); u.searchParams.set("seat", mySeat === "K" ? "E" : "K");
+  const link = u.toString();
+  navigator.clipboard?.writeText(link).then(()=> toast("Invite link copied. Send it to your friend."), ()=> prompt("Send this link:", link));
+}
+function leaveRoom(){
+  if (room?.unsub) room.unsub();
+  room = null; mode = "solo"; mySeat = "K";
+  const u = new URL(location.href); u.search = ""; history.replaceState(null, "", u);
+  location.reload();
 }
 
-async function copyInvite(){
-  if(!roomId) await createRoom();
-  if(!roomId) return;
-  const invite = buildInviteUrl(roomId);
-  try{ await navigator.clipboard.writeText(invite); toast("Invite link copied!"); }
-  catch(e){ console.error("[DL] clipboard error:", e); prompt("Copy this link:", invite); }
+/* =================== boot =================== */
+function bootSolo(){
+  const saved = store.get("dl.solo.v2");
+  if (saved?.v === 2){
+    G = { ...freshState("solo"), ...saved };
+    lastResultAt = G.result?.at || 0;
+    const stale = G.phase === "racing" && (Date.now() - (G.race?.startedAt||0))/60000 > RACE_TIMEOUT_MIN;
+    if (G.phase === "racing" && !stale && G.board?.airport){
+      render(); say("K", "Earl! Did I miss anything? Is my plane down?"); return;
+    }
+    if (G.phase === "over"){ render(); return; }
+  }
+  G.phase = "loading";
+  render();
+  say("E", line("E","hello")); setTimeout(()=> say("K", line("K","hello")), 1800);
+  newRound({ auto:true, airport: G.airport });
 }
 
-/* =================== Init =================== */
-(async function init(){
-  setSeatLabel(seat);
-  updateHUD();
-  startBlinking();
-  ensureReadyPill();
-  ensureChatUI(); // create once (hidden until needed)
-  updateTurnControls();
+(function init(){
+  const sel = $("airportSel");
+  sel.innerHTML = AIRPORTS.map(([c,n])=> `<option value="${c}">${c} · ${n}</option>`).join("");
+  sel.addEventListener("change", ()=>{ store.set("dl.airport", sel.value); newRound({ airport: sel.value }); });
+  $("friendBtn").addEventListener("click", createRoom);
+  $("copyInvite").addEventListener("click", copyInvite);
+  $("leaveRoom").addEventListener("click", leaveRoom);
+  $("resetBank").addEventListener("click", (e)=>{
+    e.preventDefault();
+    if (G.phase === "racing") return toast("Not mid-race. Let the planes land.");
+    commit({ bank:{ ...(mode==="solo"?SOLO_START:ROOM_START) }, ...(mode==="solo" ? { stats:{w:0,l:0,best:0} } : {}) });
+    say("E", "Fresh money. I like it.");
+  });
 
-  // Sofa art if present
-  const img = new Image();
-  img.onload = function() {
-    const stage = byId("stage");
-    const placeholder = stage?.querySelector(".stage-placeholder");
-    if (placeholder) placeholder.remove();
-    
-    const actualImg = document.createElement("img");
-    actualImg.src = "./sofawithkesslerandcajun.png";
-    actualImg.alt = "Kessler and the Cajun on a sofa";
-    stage?.insertBefore(actualImg, stage.firstChild);
-    
-    const faceSvg = stage?.querySelector(".faces");
-    if(faceSvg) faceSvg.style.display = "block";
-  };
-  img.onerror = function() { console.warn("[DL] Could not load sofa image, using placeholder"); };
-  img.src = "./sofawithkesslerandcajun.png";
+  initMap();
+  setInterval(spriteTick, 140);
+  setInterval(raceTick, 1000);
+  setInterval(()=>{   // idle chatter so the lounge feels alive
+    if (Date.now() - banterState.lastSay < 25000) return;
+    const s = Math.random() < 0.5 ? "E" : "K";
+    say(s, line(s, "idle"));
+  }, 9000);
+  // keep the line honest while people dither, and the board fresh while nobody has picked
+  lineTimer = setInterval(()=>{ if (G.phase === "line") refreshLine(); }, LINE_REFRESH_MS);
+  setInterval(async ()=>{
+    const controls = mode === "solo" || (mySeat && mySeat === G.turn);
+    if (G.phase !== "picking" || G.picks.E || G.picks.K || !controls || !G.board?.airport) return;
+    if (Date.now() - (G.board.updatedAt||0) < 90_000) return;
+    const b = await loadBoard(G.board.airport.iata);
+    if (b && G.phase === "picking" && !G.picks.E && !G.picks.K){ await commit({ board:b }); renderStatus(); }
+  }, 15_000);
 
-  ensureSeatButtons();
-  refreshSeatButtons();
-
-  await initFirebase();
-  await ensureRoom();
-
-  setLog("Welcome to the Diplomat's Lounge. Deal flights to start.");
-  updateTurnControls();
+  const params = new URL(location.href).searchParams;
+  const rid = params.get("room");
+  if (rid) joinRoom(rid.toUpperCase().replace(/[^A-Z0-9]/g,"").slice(0,8), (params.get("seat")||"").toUpperCase());
+  else bootSolo();
 })();

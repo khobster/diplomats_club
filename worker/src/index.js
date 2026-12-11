@@ -1,0 +1,278 @@
+/* Diplomat's Lounge API (Cloudflare Worker, free tier)
+ *
+ * GET /board?airport=JFK          -> real arrivals inbound to that airport, route-verified
+ * GET /track?airport=JFK&hex=a,b  -> live position + landing status for the raced planes
+ *
+ * Data: adsb.fi + adsb.lol (live ADS-B, free, no key, each backs up the other)
+ *       + adsbdb.com (callsign routes, free, no key).
+ * Both are free community services, so we cache aggressively and keep requests small.
+ */
+
+const UA = "diplomats-lounge/2.0 (+https://khobster.github.io/diplomats_club/)";
+const ROUTE_TTL_S = 6 * 60 * 60;   // routes barely change within a day
+const BOARD_TTL_S = 20;            // same airport within 20s gets the same board
+const TRACK_TTL_S = 4;
+const MAX_ROUTE_LOOKUPS = 36;      // stay well under the free plan's 50 subrequests
+const BOARD_SIZE = 8;
+
+/* Busy airports with field elevation (ft), so landings can be judged by height above ground */
+const AIRPORTS = {
+  ATL:{lat:33.6407, lon:-84.4277, elev:1026, city:"Atlanta"},
+  DFW:{lat:32.8998, lon:-97.0403, elev:607,  city:"Dallas/Fort Worth"},
+  DEN:{lat:39.8561, lon:-104.6737,elev:5434, city:"Denver"},
+  ORD:{lat:41.9742, lon:-87.9073, elev:672,  city:"Chicago O'Hare"},
+  LAX:{lat:33.9416, lon:-118.4085,elev:125,  city:"Los Angeles"},
+  JFK:{lat:40.6413, lon:-73.7781, elev:13,   city:"New York JFK"},
+  LGA:{lat:40.7769, lon:-73.8740, elev:21,   city:"New York LaGuardia"},
+  EWR:{lat:40.6895, lon:-74.1745, elev:18,   city:"Newark"},
+  LAS:{lat:36.0840, lon:-115.1537,elev:2181, city:"Las Vegas"},
+  MCO:{lat:28.4312, lon:-81.3081, elev:96,   city:"Orlando"},
+  MIA:{lat:25.7959, lon:-80.2870, elev:8,    city:"Miami"},
+  FLL:{lat:26.0726, lon:-80.1527, elev:9,    city:"Fort Lauderdale"},
+  CLT:{lat:35.2144, lon:-80.9473, elev:748,  city:"Charlotte"},
+  SEA:{lat:47.4502, lon:-122.3088,elev:433,  city:"Seattle"},
+  PHX:{lat:33.4342, lon:-112.0116,elev:1135, city:"Phoenix"},
+  SFO:{lat:37.6213, lon:-122.3790,elev:13,   city:"San Francisco"},
+  IAH:{lat:29.9902, lon:-95.3368, elev:97,   city:"Houston"},
+  BOS:{lat:42.3656, lon:-71.0096, elev:20,   city:"Boston"},
+  MSP:{lat:44.8848, lon:-93.2223, elev:841,  city:"Minneapolis"},
+  DTW:{lat:42.2124, lon:-83.3534, elev:645,  city:"Detroit"},
+  PHL:{lat:39.8729, lon:-75.2437, elev:36,   city:"Philadelphia"},
+  SLC:{lat:40.7899, lon:-111.9791,elev:4227, city:"Salt Lake City"},
+  BWI:{lat:39.1774, lon:-76.6684, elev:146,  city:"Baltimore"},
+  DCA:{lat:38.8521, lon:-77.0377, elev:15,   city:"Washington National"},
+  IAD:{lat:38.9531, lon:-77.4565, elev:313,  city:"Washington Dulles"},
+  SAN:{lat:32.7338, lon:-117.1933,elev:17,   city:"San Diego"},
+  MDW:{lat:41.7868, lon:-87.7522, elev:620,  city:"Chicago Midway"},
+  BNA:{lat:36.1263, lon:-86.6774, elev:599,  city:"Nashville"},
+  AUS:{lat:30.1975, lon:-97.6664, elev:542,  city:"Austin"},
+  TPA:{lat:27.9755, lon:-82.5332, elev:26,   city:"Tampa"},
+  CHS:{lat:32.8986, lon:-80.0405, elev:46,   city:"Charleston"},
+};
+
+/* ---------- geo ---------- */
+const toRad = (d)=> d*Math.PI/180;
+function nm(aLat, aLon, bLat, bLon){
+  const dLat = toRad(bLat-aLat), dLon = toRad(bLon-aLon);
+  const s = Math.sin(dLat/2)**2 + Math.cos(toRad(aLat))*Math.cos(toRad(bLat))*Math.sin(dLon/2)**2;
+  return 3440.065 * 2 * Math.asin(Math.sqrt(s));
+}
+function bearing(aLat, aLon, bLat, bLon){
+  const y = Math.sin(toRad(bLon-aLon))*Math.cos(toRad(bLat));
+  const x = Math.cos(toRad(aLat))*Math.sin(toRad(bLat)) - Math.sin(toRad(aLat))*Math.cos(toRad(bLat))*Math.cos(toRad(bLon-aLon));
+  return (Math.atan2(y,x)*180/Math.PI + 360) % 360;
+}
+const angleDiff = (a,b)=> Math.abs(((a-b)+540) % 360 - 180);
+
+/* Time to touchdown: cruise portion at ground speed, plus ~12 min for the last 40nm of approach */
+function estEtaMin(distNm, gsKt){
+  const gs = Math.max(gsKt || 0, 200);
+  const cruise = Math.max(0, distNm - 40) / gs * 60;
+  const approach = Math.min(distNm, 40) / 40 * 12;
+  return cruise + approach;
+}
+
+/* ---------- http ---------- */
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,OPTIONS",
+  "Access-Control-Allow-Headers": "*",
+};
+function json(body, status=200, maxAge=0){
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS, "Content-Type":"application/json", "Cache-Control": `public, max-age=${maxAge}` }
+  });
+}
+async function getJSON(url, timeoutMs=9000){
+  const ctrl = new AbortController();
+  const t = setTimeout(()=>ctrl.abort(), timeoutMs);
+  try{
+    const r = await fetch(url, { headers:{ "User-Agent": UA, "Accept":"application/json" }, signal: ctrl.signal });
+    if (!r.ok) return { _status: r.status };
+    return await r.json();
+  } catch(e){
+    return { _status: e?.name === "AbortError" ? "timeout" : "fetch_error" };
+  } finally { clearTimeout(t); }
+}
+
+/* Live aircraft near a point: adsb.fi is fast, adsb.lol is the backup (same readsb format) */
+async function aircraftNear(lat, lon, radiusNm){
+  const fi = await getJSON(`https://opendata.adsb.fi/api/v2/lat/${lat}/lon/${lon}/dist/${radiusNm}`, 7000);
+  if (Array.isArray(fi?.aircraft)) return { ac: fi.aircraft, src:"adsb.fi" };
+  const lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 14000);
+  if (Array.isArray(lol?.ac)) return { ac: lol.ac, src:"adsb.lol" };
+  return null;
+}
+async function aircraftByHex(hex){
+  const lol = await getJSON(`https://api.adsb.lol/v2/hex/${hex}`, 6000);
+  if (Array.isArray(lol?.ac)) return lol.ac[0] || null;
+  const fi = await getJSON(`https://opendata.adsb.fi/api/v2/hex/${hex}`, 6000);
+  if (Array.isArray(fi?.ac)) return fi.ac[0] || null;
+  if (Array.isArray(fi?.aircraft)) return fi.aircraft[0] || null;
+  return undefined; // both feeds down: unknown, not "gone"
+}
+
+/* Route lookup, memoized per isolate (Cache API is a no-op on workers.dev). Misses are cached too. */
+const ROUTES = new Map();
+async function routeFor(callsign){
+  const hit = ROUTES.get(callsign);
+  if (hit && Date.now() - hit.at < ROUTE_TTL_S * 1000) return { cached:true, route: hit.route };
+
+  let route = null;
+  try{
+    const d = await getJSON(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`, 6000);
+    const fr = d?.response?.flightroute;
+    if (fr?.origin?.iata_code && fr?.destination?.iata_code){
+      route = {
+        flight: fr.callsign_iata || fr.callsign,
+        airline: fr.airline?.name || null,
+        origin: {
+          iata: fr.origin.iata_code, city: fr.origin.municipality || fr.origin.name,
+          lat: fr.origin.latitude, lon: fr.origin.longitude, country: fr.origin.country_iso_name
+        },
+        dest: { iata: fr.destination.iata_code }
+      };
+    }
+  }catch{ route = null; }
+
+  if (ROUTES.size > 5000) ROUTES.clear();
+  ROUTES.set(callsign, { at: Date.now(), route });
+  return { cached:false, route };
+}
+
+/* ---------- /board ---------- */
+async function board(iata){
+  const ap = AIRPORTS[iata];
+  if (!ap) return json({ error:"unknown_airport" }, 400);
+
+  const raw = await aircraftNear(ap.lat, ap.lon, 220);
+  if (!raw) return json({ error:"upstream_failed" }, 503);
+
+  // Physical prefilter: airborne airliners, pointed at the field, not climbing out, not overflying high
+  const pre = [];
+  for (const a of raw.ac){
+    const cs = (a.flight || "").trim();
+    if (!/^[A-Z]{3}\d{1,4}[A-Z]{0,2}$/.test(cs)) continue;
+    if (a.lat == null || a.lon == null || a.alt_baro === "ground") continue;
+    const alt = Number(a.alt_baro) || 0, gs = Number(a.gs) || 0;
+    if (gs < 140) continue;
+    const dist = nm(a.lat, a.lon, ap.lat, ap.lon);
+    if (dist < 18 || dist > 220) continue;
+    if (angleDiff(bearing(a.lat, a.lon, ap.lat, ap.lon), a.track ?? 0) > 75) continue;
+    if ((a.baro_rate ?? 0) > 1200) continue;
+    if (dist < 70 && alt > 28000) continue;
+    const eta = estEtaMin(dist, gs);
+    if (eta < 6 || eta > 40) continue;
+    pre.push({ a, cs, dist, alt, gs, eta });
+  }
+
+  // Look at the most race-friendly ETAs first (8 to 25 min)
+  pre.sort((x,y)=> Math.abs(x.eta-15) - Math.abs(y.eta-15));
+
+  const flights = [];
+  let lookups = 0;
+  const queue = pre.slice();
+  while (queue.length && flights.length < BOARD_SIZE && lookups < MAX_ROUTE_LOOKUPS){
+    const batch = queue.splice(0, 8);
+    const results = await Promise.all(batch.map(async (c)=>{
+      const r = await routeFor(c.cs);
+      return { c, ...r };
+    }));
+    for (const { c, route, cached } of results){
+      if (!cached) lookups++;
+      if (!route || route.dest.iata !== iata || route.origin.iata === iata) continue;
+      // Stale/multi-leg guard: plane must sit near the origin->destination line
+      if (route.origin.lat != null){
+        const od = nm(route.origin.lat, route.origin.lon, ap.lat, ap.lon);
+        const op = nm(route.origin.lat, route.origin.lon, c.a.lat, c.a.lon);
+        if (op + c.dist > od * 1.25 + 60) continue;
+      }
+      flights.push({
+        hex: c.a.hex.toLowerCase(),
+        callsign: c.cs,
+        flight: /\d/.test(route.flight || "") && /^[A-Z0-9]{2}\d/.test(route.flight) ? route.flight : c.cs,
+        airline: route.airline,
+        origin: route.origin,
+        type: c.a.t || null,
+        reg: c.a.r || null,
+        lat: c.a.lat, lon: c.a.lon,
+        alt: c.alt, gs: Math.round(c.gs), track: c.a.track ?? 0,
+        baroRate: c.a.baro_rate ?? 0,
+        distNm: Math.round(c.dist),
+        etaMin: Math.round(c.eta * 10) / 10,
+      });
+    }
+  }
+
+  flights.sort((x,y)=> x.etaMin - y.etaMin);
+  return json({
+    airport: { iata, ...ap },
+    updatedAt: Date.now(),
+    source: raw.src, scanned: raw.ac.length, candidates: pre.length, lookups,
+    flights,
+  }, 200, BOARD_TTL_S);
+}
+
+/* ---------- /track ---------- */
+async function track(iata, hexes){
+  const ap = AIRPORTS[iata];
+  if (!ap) return json({ error:"unknown_airport" }, 400);
+  const ids = hexes.slice(0, 4);
+  const byHex = Object.fromEntries(await Promise.all(ids.map(async h=> [h, await aircraftByHex(h)])));
+  // The hex lookup blinks empty now and then; before calling a plane gone, sweep the area around the field
+  if (ids.some(h=> !byHex[h]?.lat)){
+    const near = await aircraftNear(ap.lat, ap.lon, 120);
+    for (const h of ids){
+      const hit = near?.ac?.find(x=> (x.hex||"").toLowerCase() === h);
+      if (hit) byHex[h] = hit;
+      else if (near && byHex[h] === undefined) byHex[h] = null;  // feeds answered: genuinely not seen
+    }
+  }
+  const out = ids.map((hex)=>{
+    const a = byHex[hex];
+    if (a === undefined) return { hex, found:false, feedDown:true };
+    if (!a || a.lat == null) return { hex, found:false };
+    const onGround = a.alt_baro === "ground";
+    // alt_baro is pressure altitude (29.92); correct it with the crew's altimeter setting when broadcast,
+    // otherwise a high-pressure day reads hundreds of feet low and calls landings early
+    const qnh = Number(a.nav_qnh);
+    const qnhFix = qnh > 940 && qnh < 1060 ? (qnh - 1013.25) * 27.3 : 0;
+    const alt = onGround ? ap.elev : Math.round((Number(a.alt_baro) || 0) + qnhFix);
+    const agl = Math.max(0, alt - ap.elev);
+    const dist = nm(a.lat, a.lon, ap.lat, ap.lon);
+    const gs = Number(a.gs) || 0;
+    // Real landing: reported on the ground at this field, or wheels-height on short final
+    const landed = (onGround && dist < 6) || (agl < 120 && dist < 2.5 && gs < 190);
+    return {
+      hex, found:true,
+      lat:a.lat, lon:a.lon, alt, agl, onGround, gs: Math.round(gs),
+      track: a.track ?? a.true_heading ?? 0, baroRate: a.baro_rate ?? 0,
+      seen: a.seen_pos ?? a.seen ?? 0,
+      distNm: Math.round(dist * 10) / 10,
+      etaMin: landed ? 0 : Math.round(estEtaMin(dist, gs) * 10) / 10,
+      landed,
+    };
+  });
+  return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out }, 200, TRACK_TTL_S);
+}
+
+export default {
+  async fetch(req, env, ctx){
+    if (req.method === "OPTIONS") return new Response(null, { status:204, headers:CORS });
+    const url = new URL(req.url);
+    const iata = (url.searchParams.get("airport") || "").toUpperCase();
+    try{
+      if (url.pathname === "/board") return await board(iata);
+      if (url.pathname === "/track"){
+        const hexes = (url.searchParams.get("hex") || "").toLowerCase().split(",").filter(h=>/^[0-9a-f]{6}$/.test(h));
+        if (!hexes.length) return json({ error:"no_hex" }, 400);
+        return await track(iata, hexes);
+      }
+      if (url.pathname === "/airports") return json(AIRPORTS, 200, 3600);
+      return json({ ok:true, endpoints:["/board?airport=JFK","/track?airport=JFK&hex=abc123","/airports"] });
+    }catch(e){
+      return json({ error:"internal", message: String(e?.message || e) }, 500);
+    }
+  }
+};
