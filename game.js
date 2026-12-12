@@ -107,6 +107,8 @@ const LINES = {
     final: ["Here she comes! Gear down, flaps out!","Final approach, Kessler. Get your wallet."],
     win: ["Ha! Pay the man. And by the man, I mean me.","That's how we do it in Texas.","Another round, on you."],
     lose: ["Well, I'll be. Put it on my tab.","Easy come, easy go. Mostly come.","Fine. FINE. Double or nothin'?"],
+    bag: ["Is that... the Son of Sam's mail? Well, I'll be. You got yourself a bet.","A sack of the Son of Sam's mail. Now that's collateral."],
+    pocket: ["That bag's mine now. And so are you, son. Fetch my luggage.","You're in my pocket now, Kessler. We'll talk about what you owe me in Houston."],
     don: ["Double or nothin'? What're you puttin' up, son, the Son of Sam's mail?","Ha! Now we're talkin'. Double it.","A man after my own heart. Double or nothin'."],
     broke: ["You cleaned me out. My wife's gonna kill me.","Well, son. You beat the Texan. Get outta here."],
     champ: ["Kessler's busted! Don't worry, I'll buy you a ginger ale."],
@@ -123,6 +125,8 @@ const LINES = {
     final: ["Here he comes, here he comes!","Short final, Earl. SHORT FINAL."],
     win: ["Oh, mama! Pay up, Earl!","I'm on a roll! I'm untouchable!","That's the system, Earl. The SYSTEM."],
     lose: ["That's a crooked runway, Earl. Crooked!","I want a recount.","He landed on purpose. On PURPOSE."],
+    bag: ["Earl, I've got collateral. The Son of Sam's mail. Newman's bringing it.","I'm putting up the mailbag, Earl. It's historic!"],
+    pocket: ["Newman's gonna kill me.","The mailbag! Earl, that's a federal matter!"],
     don: ["Double or nothing, Earl. I've got Newman bringing collateral.","Double it. I can feel the jet stream turning.","Double or nothing! I'm good for it!"],
     broke: ["I'm busted. Can you spot me a ginger ale?"],
     champ: ["I took the Texan! I TOOK THE TEXAN!"],
@@ -158,6 +162,8 @@ function freshState(kind){
     picks: { E:null, K:null },  // full flight objects
     bet: 100,
     don: null,                  // double or nothing: the locked stake for the next race
+    bag: { E:1, K:1 },          // the mailbag: each player's one bailout at $0
+    bagUp: null,                // seat whose mailbag is riding on this race
     odds: null,                 // { fav, mult, eta:{E,K} } (only feeds Earl's picks and chatter; every bet is even money)
     race: null,                 // { startedAt, startDist:{E,K} }
     result: null,               // { winner, payout, reason, at }
@@ -529,12 +535,14 @@ async function settle(winner, reason){
     let payout = 0;
     if (winner){
       const loser = opp(winner);
-      // straight even money, like the episode. A double-or-nothing can be on credit, so the loser can go into debt.
-      payout = D.don ? D.bet : Math.min(D.bet, bank[loser]);
+      // straight even money, like the episode. Lose with the mailbag up and Earl takes the bag, not money.
+      payout = D.bagUp === loser ? 0 : Math.min(D.bet, bank[loser]);
       bank[winner] += payout; bank[loser] -= payout;
     }
     const over = bank.E <= 0 || bank.K <= 0;
-    const patch = { bank, don:null, phase: over ? "over" : "done", result:{ winner, payout, reason, at: Date.now() }, turn: opp(D.turn) };
+    const bagLost = !!winner && D.bagUp === opp(winner);
+    const patch = { bank, don:null, bagUp:null, phase: over ? "over" : "done", result:{ winner, payout, reason, bagLost, at: Date.now() }, turn: opp(D.turn) };
+    if (D.bagUp) patch.bag = { ...(D.bag || { E:1, K:1 }), [D.bagUp]: 0 };   // one bailout per game, win or lose
     if (mode === "solo"){
       const st = { ...D.stats };
       if (winner === "K"){ st.w++; st.best = Math.max(st.best, payout); } else if (winner === "E") st.l++;
@@ -568,7 +576,12 @@ function celebrate(){
   chime(mine ? "win" : (mode === "solo" || mySeat ? "lose" : "ding"));
   moment(`${fl?.flight || "Flight"} LANDS`, `${CAST[w].name} wins ${money(r.payout)}`);
   say(w, line(w, "win")); setTimeout(()=> say(l, line(l, "lose")), 1400);
-  if (G.phase === "over"){
+  if (G.phase === "over" && r.bagLost){
+    setTimeout(()=>{
+      moment("THE MAILBAG IS GONE", `${CAST[w].name} owns you now.`, 3600);
+      say(w, line(w, "pocket")); setTimeout(()=> say(l, line(l, "pocket")), 1500);
+    }, 2800);
+  } else if (G.phase === "over"){
     const broke = G.bank.E <= 0 ? "E" : "K";
     setTimeout(()=>{
       moment(broke === "E" ? "YOU BEAT THE TEXAN" : "CLEANED OUT", broke === "E" ? "Earl's money clip is empty." : "Earl buys you a ginger ale.", 3600);
@@ -902,7 +915,7 @@ function renderMenu(){
     const i = Math.max(0, steps.indexOf(G.bet));
     el.innerHTML = `
       <h2>${possessive(m)} PLANE: ${esc(G.picks[m].flight)}<br>${possessive(opp(m))} PLANE: ${esc(G.picks[opp(m)].flight)}</h2>
-      <div class="say-line">${G.don ? `<em>DOUBLE OR NOTHING.</em> ${money(G.bet)} ON THE LINE.` : "STRAIGHT BET, EVEN MONEY. FIRST ONE DOWN TAKES IT."}</div>
+      <div class="say-line">${G.don ? `<em>DOUBLE OR NOTHING.</em> ${money(G.bet)} ON THE LINE.${G.bagUp ? " THE MAILBAG IS THE COLLATERAL." : ""}` : "STRAIGHT BET, EVEN MONEY. FIRST ONE DOWN TAKES IT."}</div>
       ${controls ? `<div class="row">
         ${G.don ? `<div class="stake"><b>${money(G.bet)}</b></div>` : `<div class="stake"><button class="nes" id="betDn" ${i === 0 ? "disabled" : ""}>-</button><b>${money(G.bet)}</b><button class="nes" id="betUp" ${i >= steps.length-1 ? "disabled" : ""}>+</button></div>`}
         <button class="nes go" id="goBtn" ${G.bet > 0 && (G.don || G.bet <= max) ? "" : "disabled"}>GO!</button>
@@ -917,7 +930,7 @@ function renderMenu(){
 
   if (G.phase === "racing"){
     el.innerHTML = `<h2>FIRST ONE ON THE GROUND AT ${esc(G.board.airport.iata)} WINS</h2>
-      <div class="row say-line" style="margin-top:0"><span>${money(G.bet)} ON IT${G.don ? " · DOUBLE OR NOTHING" : ""}</span></div>`;
+      <div class="row say-line" style="margin-top:0"><span>${money(G.bet)} ON IT${G.bagUp ? " · THE MAILBAG IS ON THE TABLE" : G.don ? " · DOUBLE OR NOTHING" : ""}</span></div>`;
     return;
   }
 
@@ -928,34 +941,37 @@ function renderMenu(){
     let btn = "NEXT ROUND";
     if (G.phase === "over"){
       const broke = G.bank.E <= 0 ? "E" : "K";
-      const owes = G.bank[broke] < 0 ? ` ${seatName(broke)} ${seatName(broke) === "YOU" ? "OWE" : "OWES"} ${seatName(opp(broke))} ${money(-G.bank[broke])}.` : "";
-      head = mode === "solo" ? (broke === "E" ? "YOU CLEANED OUT EARL!" : `EARL CLEANED YOU OUT.${owes}`) : `${seatName(broke)} IS BROKE.${owes}`;
+      const you = seatName(broke) === "YOU";
+      head = r.bagLost ? `${seatName(opp(broke))} TOOK THE MAILBAG.<br>${you ? "YOU'RE" : seatName(broke) + " IS"} IN ${possessive(opp(broke))} POCKET NOW.`
+        : mode === "solo" ? (broke === "E" ? "YOU CLEANED OUT EARL!" : "EARL CLEANED YOU OUT.") : `${seatName(broke)} IS BROKE.`;
       btn = "NEW GAME";
     }
     const canNext = mode === "solo" || !!mySeat;
     // lost the last one? Kramer's move: double or nothing on the next race
     const lostSeat = w ? opp(w) : null;
-    // even broke you can keep going on credit, Kramer with the mailbag. The stake doubles each time; the winner has to be able to cover it.
-    const donAmt = lostSeat && isMine(lostSeat) && G.bank[w] > 0
+    // broke? One last shot: put up the mailbag (once per game). The winner has to be able to cover it.
+    const bagShot = G.phase === "over" && lostSeat && G.bank[lostSeat] <= 0 && (G.bag?.[lostSeat] ?? 1) > 0;
+    const donAmt = lostSeat && isMine(lostSeat) && G.bank[w] > 0 && (G.phase === "done" || bagShot)
       ? Math.min((G.bet || 0) * 2, G.phase === "over" ? G.bank[w] : blindMax()) : 0;
     el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}</div>
       ${canNext ? `<div class="row"><button class="nes" id="newAptBtn" ${canPickAirport() ? "" : "hidden"}>NEW AIRPORT</button>
-        ${donAmt > 0 ? `<button class="nes" id="donBtn">DOUBLE OR NOTHING ${money(donAmt)}</button>` : ""}
+        ${donAmt > 0 ? `<button class="nes" id="donBtn">${bagShot ? "PUT UP THE MAILBAG: " : ""}DOUBLE OR NOTHING ${money(donAmt)}</button>` : ""}
         <button class="nes go" id="nextBtn">${btn}</button></div>` : ""}`;
     if (canNext && $("newAptBtn")) $("newAptBtn").onclick = async ()=>{
-      if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K" });
+      if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", bag:{ E:1, K:1 } });
       await commit({ don:null });
       backToAirports();
     };
     if (canNext) $("nextBtn").onclick = async ()=>{
-      if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K" });
+      if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", bag:{ E:1, K:1 } });
       await commit({ don:null });
       newRound();
     };
     if ($("donBtn")) $("donBtn").onclick = async ()=>{
-      await commit({ don: donAmt });
-      say(lostSeat, line(lostSeat, "don"));   // solo only: rooms have no scripted lines
-      setTimeout(()=> say("E", line("E", "don")), 1600);
+      await commit({ don: donAmt, bagUp: bagShot ? lostSeat : null });
+      const kind = bagShot ? "bag" : "don";
+      say(lostSeat, line(lostSeat, kind));   // solo only: rooms have no scripted lines
+      setTimeout(()=> say("E", line("E", kind)), 1600);
       newRound();
     };
   }
@@ -1143,7 +1159,7 @@ function bootSolo(){
     if (G.phase === "racing" && !stale && G.board?.airport){
       render(); say("K", "Earl! Did I miss anything? Is my plane down?"); return;
     }
-    if (G.phase === "over") G.bank = { ...SOLO_START };
+    if (G.phase === "over"){ G.bank = { ...SOLO_START }; G.bag = { E:1, K:1 }; }
   }
   // Only a race in the air is worth resuming. Anything else starts fresh at the airport picker.
   G = { ...G, phase:"airport", picks:{ E:null, K:null }, odds:null, race:null, result:null };
@@ -1168,7 +1184,7 @@ function bootSolo(){
     stopPolling(); clearTimeout(earlTimer);
     live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 };
     hidePlanes();
-    commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", phase:"airport", don:null,
+    commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", phase:"airport", don:null, bag:{ E:1, K:1 }, bagUp:null,
       picks:{ E:null, K:null }, odds:null, race:null, result:null, ...(mode === "solo" ? { stats:{ w:0, l:0, best:0 } } : {}) });
     say("E", "Fresh money. I like it.");
   });
