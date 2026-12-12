@@ -390,8 +390,7 @@ async function choose(seat, flight){
   if (picker() !== seat) return;
   if (["E","K"].some(s=> G.picks[s]?.hex === flight.hex)) return;
   const picks = { ...G.picks, [seat]: flight };
-  const fav = (G.board.flights[0]?.hex === flight.hex);
-  say(seat, line(seat, fav ? "pickFav" : "pickDog", { f: flight.flight, c: flight.origin?.city }));
+  say(seat, line(seat, Math.random() < 0.5 ? "pickFav" : "pickDog", { f: flight.flight, c: flight.origin?.city }));
   if (picks.E && picks.K){
     await commit({ picks, phase:"line", odds:null });
   } else {
@@ -450,13 +449,12 @@ async function refreshLineInner(){
     if (p?.found) picks[s] = { ...picks[s], lat:p.lat, lon:p.lon, alt:p.alt, gs:p.gs, track:p.track, distNm:p.distNm, etaMin:p.etaMin };
   }
   const odds = makeOdds(picks.E.etaMin, picks.K.etaMin);
-  const maxBet = maxBetFor(odds);
+  const maxBet = blindMax();
   await commit({ picks, odds, bet: clamp(G.bet || 100, Math.min(25, maxBet), maxBet) });
 }
-function maxBetFor(odds){
-  const dog = opp(odds.fav);
-  return Math.max(0, Math.floor(Math.min(G.bank[dog], G.bank[odds.fav]/odds.mult)));
-}
+
+/* The line stays secret until the planes land, so the cap can't depend on it */
+function blindMax(){ return Math.max(0, Math.min(G.bank.E, G.bank.K)); }
 
 /* =================== race =================== */
 async function shake(){
@@ -565,7 +563,8 @@ function celebrate(){
   const w = r.winner, l = opp(w), fl = G.picks[w];
   const mine = isMine(w);
   chime(mine ? "win" : (mode === "solo" || mySeat ? "lose" : "ding"));
-  moment(`${fl?.flight || "Flight"} LANDS`, `${CAST[w].name} wins ${money(r.payout)}`);
+  const dog = G.odds && w !== G.odds.fav && G.odds.mult > 1;
+  moment(`${fl?.flight || "Flight"} LANDS`, dog ? `Long shot! ${G.odds.mult} to 1. ${CAST[w].name} wins ${money(r.payout)}` : `${CAST[w].name} wins ${money(r.payout)}`);
   say(w, line(w, "win")); setTimeout(()=> say(l, line(l, "lose")), 1400);
   if (G.phase === "over"){
     const broke = G.bank.E <= 0 ? "E" : "K";
@@ -785,6 +784,13 @@ function cleanName(v){ return String(v || "").toUpperCase().replace(/[^A-Z0-9 .'
 function shortName(s){ return mode === "room" ? nameOf(s) : (isMine(s) ? "YOU" : "EARL"); }
 function seatName(s){ return isMine(s) ? "YOU" : nameOf(s); }
 function possessive(s){ return isMine(s) ? "YOUR" : seatName(s) + "'S"; }
+// what the sealed line was, shown once someone's on the ground
+function lineReveal(w){
+  const o = G.odds; if (!o) return "";
+  if (o.mult <= 1) return "THE LINE: DEAD EVEN. A COIN FLIP.";
+  return w === o.fav ? `THE LINE: ${seatName(w)} HAD THE FAVORITE. EVEN MONEY.`
+    : `THE LINE: <em>${o.mult} TO 1</em>. THE LONG SHOT CAME IN!`;
+}
 function winAmount(s){ return s === G.odds?.fav ? G.bet : Math.round(G.bet * (G.odds?.mult || 1)); }
 
 function render(){
@@ -897,14 +903,12 @@ function renderMenu(){
     if (!G.odds){ el.innerHTML = `<h2>RADIOING THE TOWER…</h2>`; return; }
     const m = me() || "K";
     const controls = mode === "solo" || mySeat === G.turn;
-    const max = maxBetFor(G.odds);
+    const max = blindMax();
     const steps = [...new Set([...BETS.filter(v=> v < max), max])].filter(v=> v > 0);
     const i = Math.max(0, steps.indexOf(G.bet));
     el.innerHTML = `
       <h2>${possessive(m)} PLANE: ${esc(G.picks[m].flight)}<br>${possessive(opp(m))} PLANE: ${esc(G.picks[opp(m)].flight)}</h2>
-      <div class="say-line">${mySeat || mode === "solo"
-        ? `IF ${seatName(m) === "YOU" ? "YOU WIN" : seatName(m) + " WINS"}: <em>+${money(winAmount(m))}</em><br>IF ${seatName(opp(m))} WINS: <em>-${money(winAmount(opp(m)))}</em>`
-        : `${seatName("E")} WINS ${money(winAmount("E"))} · ${seatName("K")} WINS ${money(winAmount("K"))}`}</div>
+      <div class="say-line">THE LINE STAYS SEALED TILL THEY LAND.<br>FAVORITE WINS: EVEN MONEY. LONG SHOT WINS: <em>IT PAYS BIG.</em></div>
       ${controls ? `<div class="row">
         <div class="stake"><button class="nes" id="betDn" ${i === 0 ? "disabled" : ""}>-</button><b>${money(G.bet)}</b><button class="nes" id="betUp" ${i >= steps.length-1 ? "disabled" : ""}>+</button></div>
         <button class="nes go" id="goBtn" ${G.bet > 0 && G.bet <= max ? "" : "disabled"}>GO!</button>
@@ -919,7 +923,7 @@ function renderMenu(){
 
   if (G.phase === "racing"){
     el.innerHTML = `<h2>FIRST ONE ON THE GROUND AT ${esc(G.board.airport.iata)} WINS</h2>
-      <div class="row say-line" style="margin-top:0"><span>${me() ? `WIN <em>+${money(winAmount(me()))}</em> · LOSE <em>-${money(winAmount(opp(me())))}</em>` : `${money(G.bet)} ON IT`}</span></div>`;
+      <div class="row say-line" style="margin-top:0"><span>${money(G.bet)} ON IT · THE LINE OPENS AT TOUCHDOWN</span></div>`;
     return;
   }
 
@@ -934,7 +938,7 @@ function renderMenu(){
       btn = "NEW GAME";
     }
     const canNext = mode === "solo" || !!mySeat;
-    el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}</div>
+    el.innerHTML = `<h2>${head}</h2><div class="say-line">${w ? lineReveal(w) + "<br>" : ""}${esc((r.reason || "").toUpperCase())}</div>
       ${canNext ? `<div class="row"><button class="nes" id="newAptBtn" ${canPickAirport() ? "" : "hidden"}>NEW AIRPORT</button><button class="nes go" id="nextBtn">${btn}</button></div>` : ""}`;
     if (canNext && $("newAptBtn")) $("newAptBtn").onclick = async ()=>{
       if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K" });
