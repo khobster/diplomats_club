@@ -269,7 +269,7 @@ function hidePlanes(){ for (const s of ["E","K"]){ const el = $("plane"+s); el.s
 /* x = how much of its trip is done, y = altitude; the runway sits at the right */
 function placePlane(s){
   const el = $("plane"+s), f = G.picks[s];
-  if (!f || !G.board?.airport || !["line","racing","done","over"].includes(G.phase)){ el.style.display = "none"; return; }
+  if (!f || !G.board?.airport || !["racing","done","over"].includes(G.phase)){ el.style.display = "none"; return; }   // hidden while betting: no peeking
   if (!el.dataset.built){
     el.innerHTML = planeSVG(SEAT_COLOR[s]) + `<span class="tag" style="color:${SEAT_COLOR[s]};${s === "K" ? "top:auto;bottom:-12px" : ""}"></span>`;
     el.dataset.built = "1";
