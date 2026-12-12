@@ -865,7 +865,8 @@ function renderMenu(){
   if (G.phase === "loading"){ el.innerHTML = `<h2>CHECKING THE ARRIVALS BOARD…</h2>`; return; }
 
   if (G.phase === "picking"){
-    const flights = (G.board?.flights || []).slice(0, 5);
+    // the board comes soonest-first; list it by flight number so the order doesn't give the race away
+    const flights = (G.board?.flights || []).slice(0, 5).sort((a,b)=> a.flight.localeCompare(b.flight));
     if (!flights.length){
       el.innerHTML = `<h2>NO PLANES COMING IN AT ${esc(G.airport)} RIGHT NOW.</h2><button class="nes" id="busyBtn">PICK ANOTHER AIRPORT</button>`;
       $("busyBtn").onclick = backToAirports;
@@ -882,8 +883,7 @@ function renderMenu(){
       const city = (f.origin?.city || f.origin?.iata || "?").toUpperCase();
       return `<button class="opt ${cls}" data-hex="${esc(f.hex)}" ${!myTurn || owner ? "disabled" : ""}>
         <span class="cur">▶</span>
-        <span>${esc(f.flight)} FROM ${esc(city)}<small>${owner ? possessive(owner) + " PLANE" : `${esc((f.airline || "").toUpperCase())} · ${miles(f.distNm)} MI OUT`}</small></span>
-        <span class="min">${mins(f.etaMin)}</span>
+        <span>${esc(f.flight)} FROM ${esc(city)}<small>${owner ? possessive(owner) + " PLANE" : esc((f.airline || "").toUpperCase())}</small></span>
       </button>`;
     }).join("");
     el.querySelectorAll(".opt").forEach(b=> b.onclick = ()=>{
@@ -901,7 +901,7 @@ function renderMenu(){
     const steps = [...new Set([...BETS.filter(v=> v < max), max])].filter(v=> v > 0);
     const i = Math.max(0, steps.indexOf(G.bet));
     el.innerHTML = `
-      <h2>${possessive(m)} PLANE: ${esc(G.picks[m].flight)}, ~${mins(G.odds.eta[m])}<br>${possessive(opp(m))} PLANE: ${esc(G.picks[opp(m)].flight)}, ~${mins(G.odds.eta[opp(m)])}</h2>
+      <h2>${possessive(m)} PLANE: ${esc(G.picks[m].flight)}<br>${possessive(opp(m))} PLANE: ${esc(G.picks[opp(m)].flight)}</h2>
       <div class="say-line">${mySeat || mode === "solo"
         ? `IF ${seatName(m) === "YOU" ? "YOU WIN" : seatName(m) + " WINS"}: <em>+${money(winAmount(m))}</em><br>IF ${seatName(opp(m))} WINS: <em>-${money(winAmount(opp(m)))}</em>`
         : `${seatName("E")} WINS ${money(winAmount("E"))} · ${seatName("K")} WINS ${money(winAmount("K"))}`}</div>
