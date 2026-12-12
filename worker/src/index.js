@@ -306,7 +306,8 @@ async function track(iata, hexes, scope=false){
 }
 
 /* Which lounges have the best races right now? A cron scans a fifth of the airports every
-   minute (gentle on the free feed, which throttles bursts) and keeps the results in KV,
+   minute (gentle on the free feed, which throttles bursts) and keeps the results in D1 (KV's free
+   plan only allows 1,000 writes a day for the whole account; D1 allows 100,000),
    so the picker loads instantly. Same physical arrival filter as the board, no route lookups.
    "Competitive" means neck and neck: two arrivals in the race window landing within a minute. */
 const RACE_MIN = 8, RACE_MAX = 22;
@@ -342,7 +343,8 @@ async function hotOne(iata){
   return { iata, n, races, close, tight: tight == null ? null : Math.round(tight * 60),
     score: n < 2 ? 0 : Math.min(races, 6) * 4 + Math.min(close, 8) + Math.min(n, 12) * 0.25, at: Date.now() };
 }
-const HOT_KEY = "hot:v2";
+// one row per airport; the table is created on first use
+const HOT_DDL = "CREATE TABLE IF NOT EXISTS hot (iata TEXT PRIMARY KEY, row TEXT NOT NULL, at INTEGER NOT NULL)";
 async function scanSlice(env, slice){
   const codes = Object.keys(AIRPORTS).sort().filter((_, i)=> i % 5 === slice);
   const out = {}, queue = codes.slice();
@@ -354,15 +356,16 @@ async function scanSlice(env, slice){
     await new Promise(r=> setTimeout(r, wait));
     for (const c of retry){ out[c] = await hotOne(c); budget--; }
   }
-  const prev = (await env.HOT.get(HOT_KEY, "json")) || {};
-  for (const [c, row] of Object.entries(out)) if (!row.down) prev[c] = row;
-  await env.HOT.put(HOT_KEY, JSON.stringify(prev));
+  const ok = Object.values(out).filter(r=> !r.down);
+  const up = env.DB.prepare("INSERT INTO hot (iata, row, at) VALUES (?1, ?2, ?3) ON CONFLICT(iata) DO UPDATE SET row = ?2, at = ?3");
+  await env.DB.batch([env.DB.prepare(HOT_DDL), ...ok.map(r=> up.bind(r.iata, JSON.stringify(r), r.at))]);
   return out;
 }
 async function hot(env){
-  const all = (await env.HOT.get(HOT_KEY, "json")) || {};
-  const fresh = Object.values(all).filter(r=> Date.now() - r.at < 15 * 60000)
-    .map(r=> ({ ...r, city: AIRPORTS[r.iata]?.city || r.iata }));
+  let rows = [];
+  try{ rows = (await env.DB.prepare("SELECT row FROM hot WHERE at > ?1").bind(Date.now() - 15 * 60000).all()).results || []; }
+  catch(e){ rows = []; }   // table not created yet: the first cron run makes it
+  const fresh = rows.map(x=> JSON.parse(x.row)).map(r=> ({ ...r, city: AIRPORTS[r.iata]?.city || r.iata }));
   return json({ updatedAt: Date.now(), airports: fresh }, 200, 60);
 }
 
@@ -383,7 +386,6 @@ export default {
       }
       if (url.pathname === "/airports") return json(AIRPORTS, 200, 3600);
       if (url.pathname === "/hot") return await hot(env);
-      if (url.pathname === "/hot/scan") return json(await scanSlice(env, Number(url.searchParams.get("slice")) % 5 || 0), 200, 0);
       return json({ ok:true, endpoints:["/board?airport=JFK","/track?airport=JFK&hex=abc123","/airports"] });
     }catch(e){
       return json({ error:"internal", message: String(e?.message || e) }, 500);

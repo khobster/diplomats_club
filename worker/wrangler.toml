@@ -3,10 +3,11 @@ main = "src/index.js"
 compatibility_date = "2024-09-23"
 workers_dev = true
 
-# scan results for the airport picker (free KV)
-[[kv_namespaces]]
-binding = "HOT"
-id = "764672b7c4ac4fdb83aeb7f9f67bb945"
+# scan results for the airport picker (free D1; KV's 1,000 writes/day account limit was too tight)
+[[d1_databases]]
+binding = "DB"
+database_name = "diplomats-hot"
+database_id = "b017608c-bc4a-4bca-bb50-c309515360e0"
 
 # every minute, scan a fifth of the airports (the whole list every 5 minutes)
 [triggers]
