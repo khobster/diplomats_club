@@ -453,7 +453,7 @@ async function refreshLineInner(){
   }
   const odds = makeOdds(picks.E.etaMin, picks.K.etaMin);
   const maxBet = blindMax();
-  await commit({ picks, odds, bet: G.don ? Math.min(G.don, maxBet) : clamp(G.bet || 100, Math.min(25, maxBet), maxBet) });
+  await commit({ picks, odds, bet: G.don ? G.don : clamp(G.bet || 100, Math.min(25, maxBet), maxBet) });
 }
 
 /* Even money, so you can bet up to what the poorer of the two has */
@@ -529,7 +529,8 @@ async function settle(winner, reason){
     let payout = 0;
     if (winner){
       const loser = opp(winner);
-      payout = Math.min(D.bet, bank[loser]);   // straight even money, like the episode
+      // straight even money, like the episode. A double-or-nothing can be on credit, so the loser can go into debt.
+      payout = D.don ? D.bet : Math.min(D.bet, bank[loser]);
       bank[winner] += payout; bank[loser] -= payout;
     }
     const over = bank.E <= 0 || bank.K <= 0;
@@ -904,7 +905,7 @@ function renderMenu(){
       <div class="say-line">${G.don ? `<em>DOUBLE OR NOTHING.</em> ${money(G.bet)} ON THE LINE.` : "STRAIGHT BET, EVEN MONEY. FIRST ONE DOWN TAKES IT."}</div>
       ${controls ? `<div class="row">
         ${G.don ? `<div class="stake"><b>${money(G.bet)}</b></div>` : `<div class="stake"><button class="nes" id="betDn" ${i === 0 ? "disabled" : ""}>-</button><b>${money(G.bet)}</b><button class="nes" id="betUp" ${i >= steps.length-1 ? "disabled" : ""}>+</button></div>`}
-        <button class="nes go" id="goBtn" ${G.bet > 0 && G.bet <= max ? "" : "disabled"}>GO!</button>
+        <button class="nes go" id="goBtn" ${G.bet > 0 && (G.don || G.bet <= max) ? "" : "disabled"}>GO!</button>
       </div>` : `<div class="row say-line">${seatName(G.turn)} IS SETTING THE BET…</div>`}`;
     if (controls && !G.don){
       $("betDn").onclick = ()=> commit({ bet: steps[Math.max(0, i-1)] });
@@ -927,13 +928,16 @@ function renderMenu(){
     let btn = "NEXT ROUND";
     if (G.phase === "over"){
       const broke = G.bank.E <= 0 ? "E" : "K";
-      head = mode === "solo" ? (broke === "E" ? "YOU CLEANED OUT EARL!" : "EARL CLEANED YOU OUT.") : `${seatName(broke)} IS BROKE. GAME OVER.`;
+      const owes = G.bank[broke] < 0 ? ` ${seatName(broke)} ${seatName(broke) === "YOU" ? "OWE" : "OWES"} ${seatName(opp(broke))} ${money(-G.bank[broke])}.` : "";
+      head = mode === "solo" ? (broke === "E" ? "YOU CLEANED OUT EARL!" : `EARL CLEANED YOU OUT.${owes}`) : `${seatName(broke)} IS BROKE.${owes}`;
       btn = "NEW GAME";
     }
     const canNext = mode === "solo" || !!mySeat;
     // lost the last one? Kramer's move: double or nothing on the next race
     const lostSeat = w ? opp(w) : null;
-    const donAmt = G.phase === "done" && lostSeat && isMine(lostSeat) ? Math.min((G.bet || 0) * 2, blindMax()) : 0;
+    // even broke you can keep going on credit, Kramer with the mailbag. The stake doubles each time; the winner has to be able to cover it.
+    const donAmt = lostSeat && isMine(lostSeat) && G.bank[w] > 0
+      ? Math.min((G.bet || 0) * 2, G.phase === "over" ? G.bank[w] : blindMax()) : 0;
     el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}</div>
       ${canNext ? `<div class="row"><button class="nes" id="newAptBtn" ${canPickAirport() ? "" : "hidden"}>NEW AIRPORT</button>
         ${donAmt > 0 ? `<button class="nes" id="donBtn">DOUBLE OR NOTHING ${money(donAmt)}</button>` : ""}
