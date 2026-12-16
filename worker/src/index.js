@@ -3,7 +3,7 @@
  * GET /board?airport=JFK          -> real arrivals inbound to that airport, route-verified
  * GET /track?airport=JFK&hex=a,b  -> live position + landing status for the raced planes
  *
- * Data: adsb.fi + adsb.lol (live ADS-B, free, no key, each backs up the other)
+ * Data: adsb.lol (live ADS-B, free, no key; adsb.fi blocks Cloudflare)
  *       + adsbdb.com (callsign routes, free, no key).
  * Both are free community services, so we cache aggressively and keep requests small.
  */
@@ -127,28 +127,28 @@ async function getJSON(url, timeoutMs=9000){
   } finally { clearTimeout(t); }
 }
 
-/* Live aircraft near a point: adsb.fi is fast, adsb.lol is the backup (same readsb format) */
+/* Live aircraft near a point, from adsb.lol (adsb.fi answers Cloudflare with 403, so it's not asked).
+   adsb.lol throttles bursts, so: short timeouts, two quick retries, and a few seconds of sharing so two
+   players polling the same airport (or the board right after the scan) cost one request, not several. */
 let lastUpstream = null;
+const NEAR = new Map();
 async function aircraftNear(lat, lon, radiusNm){
-  const fi = await getJSON(`https://opendata.adsb.fi/api/v2/lat/${lat}/lon/${lon}/dist/${radiusNm}`, 7000);
-  if (Array.isArray(fi?.aircraft)) return { ac: fi.aircraft, src:"adsb.fi" };
+  const key = `${lat},${lon},${radiusNm}`, hit = NEAR.get(key);
+  if (hit && Date.now() - hit.at < 4000) return hit.val;
   let lol;
   for (let t = 0; t < 3; t++){
-    lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 14000);
-    if (Array.isArray(lol?.ac)) return { ac: lol.ac, src:"adsb.lol" };
-    if (lol?._status === "timeout") break;
-    await new Promise(r=> setTimeout(r, 700 * (t + 1)));   // brief throttles clear in a second or two
+    lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 6000);
+    if (Array.isArray(lol?.ac)){ const val = { ac: lol.ac, src:"adsb.lol" }; NEAR.set(key, { at: Date.now(), val }); return val; }
+    if (lol?._status === "timeout" || t === 2) break;
+    await new Promise(r=> setTimeout(r, 800 * (t + 1)));   // brief throttles clear in a second or two
   }
-  lastUpstream = { fi: fi?._status ?? "bad_shape", lol: lol?._status ?? "bad_shape" };
+  lastUpstream = { lol: lol?._status ?? "bad_shape" };
   return null;
 }
 async function aircraftByHex(hex){
-  const lol = await getJSON(`https://api.adsb.lol/v2/hex/${hex}`, 6000);
+  const lol = await getJSON(`https://api.adsb.lol/v2/hex/${hex}`, 5000);
   if (Array.isArray(lol?.ac)) return lol.ac[0] || null;
-  const fi = await getJSON(`https://opendata.adsb.fi/api/v2/hex/${hex}`, 6000);
-  if (Array.isArray(fi?.ac)) return fi.ac[0] || null;
-  if (Array.isArray(fi?.aircraft)) return fi.aircraft[0] || null;
-  return undefined; // both feeds down: unknown, not "gone"
+  return undefined; // feed down: unknown, not "gone"
 }
 
 /* Route lookup, memoized per isolate (Cache API is a no-op on workers.dev). Misses are cached too. */
@@ -257,19 +257,19 @@ async function track(iata, hexes, scope=false){
   const ap = AIRPORTS[iata];
   if (!ap) return json({ error:"unknown_airport" }, 400);
   const ids = hexes.slice(0, 4);
-  const [hexResults, area] = await Promise.all([
-    Promise.all(ids.map(async h=> [h, await aircraftByHex(h)])),
-    scope ? aircraftNear(ap.lat, ap.lon, 70) : Promise.resolve(null),
-  ]);
-  const byHex = Object.fromEntries(hexResults);
-  // The hex lookup blinks empty now and then; before calling a plane gone, sweep the area around the field
-  if (ids.some(h=> !byHex[h]?.lat)){
-    const near = area || await aircraftNear(ap.lat, ap.lon, 120);
-    for (const h of ids){
-      const hit = near?.ac?.find(x=> (x.hex||"").toLowerCase() === h);
-      if (hit) byHex[h] = hit;
-      else if (near && byHex[h] === undefined) byHex[h] = null;  // feeds answered: genuinely not seen
-    }
+  // One sweep around the field (wide enough for a racer 20+ minutes out) usually finds both racers and
+  // the traffic for the map, which is a third of the requests the free feed used to get per update
+  const area = await aircraftNear(ap.lat, ap.lon, 150);
+  const byHex = {};
+  for (const h of ids){
+    const hit = area?.ac?.find(x=> (x.hex||"").toLowerCase() === h);
+    byHex[h] = hit || (area ? null : undefined);
+  }
+  // a racer the sweep missed (out of range, or the sweep failed): ask for that plane by itself
+  const miss = ids.filter(h=> !byHex[h]?.lat);
+  if (miss.length){
+    const res = await Promise.all(miss.map(async h=> [h, await aircraftByHex(h)]));
+    for (const [h, a] of res) if (a !== undefined || byHex[h] === undefined) byHex[h] = a ?? byHex[h];
   }
   const out = ids.map((hex)=>{
     const a = byHex[hex];
@@ -298,14 +298,14 @@ async function track(iata, hexes, scope=false){
   });
   // Everything else in the sky around the field, for the radar scope
   const traffic = scope && area ? area.ac
-    .filter(a=> a.lat != null && a.alt_baro !== "ground" && !ids.includes((a.hex||"").toLowerCase()))
+    .filter(a=> a.lat != null && a.alt_baro !== "ground" && !ids.includes((a.hex||"").toLowerCase()) && nm(a.lat, a.lon, ap.lat, ap.lon) <= 70)
     .sort((x,y)=> nm(x.lat, x.lon, ap.lat, ap.lon) - nm(y.lat, y.lon, ap.lat, ap.lon))
     .slice(0, 80)
     .map(a=> ({ hex:(a.hex||"").toLowerCase(), cs:(a.flight||"").trim(), lat:a.lat, lon:a.lon, alt:Number(a.alt_baro)||0, gs:Math.round(Number(a.gs)||0), track:a.track ?? 0 })) : undefined;
   return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out, traffic }, 200, TRACK_TTL_S);
 }
 
-/* Which lounges have the best races right now? A cron scans a fifth of the airports every
+/* Which lounges have the best races right now? A cron scans a tenth of the airports every
    minute (gentle on the free feed, which throttles bursts) and keeps the results in D1 (KV's free
    plan only allows 1,000 writes a day for the whole account; D1 allows 100,000),
    so the picker loads instantly. Same physical arrival filter as the board, no route lookups.
@@ -346,7 +346,7 @@ async function hotOne(iata){
 // one row per airport; the table is created on first use
 const HOT_DDL = "CREATE TABLE IF NOT EXISTS hot (iata TEXT PRIMARY KEY, row TEXT NOT NULL, at INTEGER NOT NULL)";
 async function scanSlice(env, slice){
-  const codes = Object.keys(AIRPORTS).sort().filter((_, i)=> i % 5 === slice);
+  const codes = Object.keys(AIRPORTS).sort().filter((_, i)=> i % 10 === slice);
   const out = {}, queue = codes.slice();
   await Promise.all(Array.from({ length:2 }, async ()=>{ while (queue.length){ const c = queue.shift(); out[c] = await hotOne(c); } }));
   let budget = 48 - codes.length;     // the free plan allows 50 subrequests per run
@@ -363,7 +363,7 @@ async function scanSlice(env, slice){
 }
 async function hot(env){
   let rows = [];
-  try{ rows = (await env.DB.prepare("SELECT row FROM hot WHERE at > ?1").bind(Date.now() - 15 * 60000).all()).results || []; }
+  try{ rows = (await env.DB.prepare("SELECT row FROM hot WHERE at > ?1").bind(Date.now() - 25 * 60000).all()).results || []; }
   catch(e){ rows = []; }   // table not created yet: the first cron run makes it
   const fresh = rows.map(x=> JSON.parse(x.row)).map(r=> ({ ...r, city: AIRPORTS[r.iata]?.city || r.iata }));
   return json({ updatedAt: Date.now(), airports: fresh }, 200, 60);
@@ -371,7 +371,7 @@ async function hot(env){
 
 export default {
   async scheduled(event, env, ctx){
-    await scanSlice(env, Math.floor(event.scheduledTime / 60000) % 5);
+    await scanSlice(env, Math.floor(event.scheduledTime / 60000) % 10);
   },
   async fetch(req, env, ctx){
     if (req.method === "OPTIONS") return new Response(null, { status:204, headers:CORS });

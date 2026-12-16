@@ -473,15 +473,21 @@ async function shake(){
   await commit({ phase:"racing", race:{ startedAt: Date.now(), startDist }, result:null, round:(G.round || 0) + 1 });
 }
 
+let polling = false;
+async function pollOnce(){
+  if (polling) return;          // a slow update is still out: don't stack another on the free feed
+  if (G.phase !== "racing"){ stopPolling(); return; }
+  polling = true;
+  try{ await pollRace(); }catch(e){ console.warn("[DL] poll", e.message); }
+  finally{ polling = false; }
+}
 function startPolling(){
   if (pollTimer) return;
-  const run = async ()=>{
-    if (G.phase !== "racing"){ stopPolling(); return; }
-    try{ await pollRace(); }catch(e){ console.warn("[DL] poll", e.message); }
-  };
-  run();
-  pollTimer = setInterval(run, POLL_MS);
+  pollOnce();
+  pollTimer = setInterval(pollOnce, POLL_MS);
 }
+// phones pause the page when the screen locks or you switch apps: catch up the moment you're back
+document.addEventListener("visibilitychange", ()=>{ if (!document.hidden && pollTimer) pollOnce(); });
 function stopPolling(){ if (pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
 
 async function pollRace(){
