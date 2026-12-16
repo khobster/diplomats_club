@@ -12,3 +12,7 @@ database_id = "b017608c-bc4a-4bca-bb50-c309515360e0"
 # every minute, scan a fifth of the airports (the whole list every 5 minutes)
 [triggers]
 crons = ["* * * * *"]
+
+# backup flight feed: an AWS Lambda relay to adsb.fi (which blocks Cloudflare); key is a secret (RELAY_KEY)
+[vars]
+RELAY_URL = "https://a74h57wkf4ahp4sdt3uvf75xvy0bruec.lambda-url.us-east-1.on.aws/"

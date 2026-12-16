@@ -127,28 +127,42 @@ async function getJSON(url, timeoutMs=9000){
   } finally { clearTimeout(t); }
 }
 
-/* Live aircraft near a point, from adsb.lol (adsb.fi answers Cloudflare with 403, so it's not asked).
-   adsb.lol throttles bursts, so: short timeouts, two quick retries, and a few seconds of sharing so two
-   players polling the same airport (or the board right after the scan) cost one request, not several. */
+/* Live aircraft near a point. adsb.lol first; when it throttles or stalls, the backup is adsb.fi through
+   our AWS Lambda relay (adsb.fi blocks Cloudflare but answers AWS). Same readsb format from both.
+   A few seconds of sharing means two players polling the same airport cost one request, not several. */
 let lastUpstream = null;
 const NEAR = new Map();
-async function aircraftNear(lat, lon, radiusNm){
+let ENV = {};   // set per request/cron so the helpers can reach the relay settings
+function relay(params){
+  if (!ENV.RELAY_URL || !ENV.RELAY_KEY) return Promise.resolve({ _status: "no_relay" });
+  const ctrl = new AbortController(), t = setTimeout(()=> ctrl.abort(), 8000);
+  return fetch(`${ENV.RELAY_URL}?${new URLSearchParams(params)}`, { headers:{ "x-relay-key": ENV.RELAY_KEY }, signal: ctrl.signal })
+    .then(r=> r.ok ? r.json() : { _status: r.status })
+    .catch(e=> ({ _status: e?.name === "AbortError" ? "timeout" : "fetch_error" }))
+    .finally(()=> clearTimeout(t));
+}
+async function aircraftNear(lat, lon, radiusNm, { backup = true } = {}){
   const key = `${lat},${lon},${radiusNm}`, hit = NEAR.get(key);
   if (hit && Date.now() - hit.at < 4000) return hit.val;
-  let lol;
-  for (let t = 0; t < 3; t++){
-    lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 6000);
-    if (Array.isArray(lol?.ac)){ const val = { ac: lol.ac, src:"adsb.lol" }; NEAR.set(key, { at: Date.now(), val }); return val; }
-    if (lol?._status === "timeout" || t === 2) break;
-    await new Promise(r=> setTimeout(r, 800 * (t + 1)));   // brief throttles clear in a second or two
-  }
-  lastUpstream = { lol: lol?._status ?? "bad_shape" };
+  const keep = (ac, src)=>{ const val = { ac, src }; NEAR.set(key, { at: Date.now(), val }); return val; };
+  let lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, backup ? 3500 : 6000);
+  if (Array.isArray(lol?.ac)) return keep(lol.ac, "adsb.lol");
+  // throttled or stalled: go straight to the backup instead of waiting on adsb.lol
+  const fi = backup ? await relay({ lat, lon, dist: Math.min(radiusNm, 250) }) : null;
+  if (Array.isArray(fi?.ac)) return keep(fi.ac, "adsb.fi");
+  // both refused: one last try at adsb.lol after a beat
+  await new Promise(r=> setTimeout(r, 900));
+  lol = await getJSON(`https://api.adsb.lol/v2/point/${lat}/${lon}/${radiusNm}`, 6000);
+  if (Array.isArray(lol?.ac)) return keep(lol.ac, "adsb.lol");
+  lastUpstream = { lol: lol?._status ?? "bad_shape", fi: fi?._status ?? "skipped" };
   return null;
 }
 async function aircraftByHex(hex){
   const lol = await getJSON(`https://api.adsb.lol/v2/hex/${hex}`, 5000);
   if (Array.isArray(lol?.ac)) return lol.ac[0] || null;
-  return undefined; // feed down: unknown, not "gone"
+  const fi = await relay({ hex });
+  if (Array.isArray(fi?.ac)) return fi.ac[0] || null;
+  return undefined; // both feeds down: unknown, not "gone"
 }
 
 /* Route lookup, memoized per isolate (Cache API is a no-op on workers.dev). Misses are cached too. */
@@ -302,7 +316,7 @@ async function track(iata, hexes, scope=false){
     .sort((x,y)=> nm(x.lat, x.lon, ap.lat, ap.lon) - nm(y.lat, y.lon, ap.lat, ap.lon))
     .slice(0, 80)
     .map(a=> ({ hex:(a.hex||"").toLowerCase(), cs:(a.flight||"").trim(), lat:a.lat, lon:a.lon, alt:Number(a.alt_baro)||0, gs:Math.round(Number(a.gs)||0), track:a.track ?? 0 })) : undefined;
-  return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out, traffic }, 200, TRACK_TTL_S);
+  return json({ updatedAt: Date.now(), airport:{ iata, ...ap }, planes: out, traffic, src: area?.src || null }, 200, TRACK_TTL_S);
 }
 
 /* Which lounges have the best races right now? A cron scans a tenth of the airports every
@@ -313,7 +327,8 @@ async function track(iata, hexes, scope=false){
 const RACE_MIN = 8, RACE_MAX = 22;
 async function hotOne(iata){
   const ap = AIRPORTS[iata];
-  const lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/80`, 9000);
+  let lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/80`, 9000);
+  if (!Array.isArray(lol?.ac)){ const fi = await relay({ lat: ap.lat, lon: ap.lon, dist: 80 }); if (Array.isArray(fi?.ac)) lol = fi; }   // backup feed
   if (!Array.isArray(lol?.ac)) return { iata, down: lol?._status ?? "bad_shape" };
   const etas = [];
   for (const a of lol.ac){
@@ -371,9 +386,11 @@ async function hot(env){
 
 export default {
   async scheduled(event, env, ctx){
+    ENV = env;
     await scanSlice(env, Math.floor(event.scheduledTime / 60000) % 10);
   },
   async fetch(req, env, ctx){
+    ENV = env;
     if (req.method === "OPTIONS") return new Response(null, { status:204, headers:CORS });
     const url = new URL(req.url);
     const iata = (url.searchParams.get("airport") || "").toUpperCase();
