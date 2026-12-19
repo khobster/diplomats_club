@@ -34,6 +34,9 @@ const POLL_MS = 10_000;
 const LINE_REFRESH_MS = 40_000;
 const LOST_MS = 5 * 60_000;
 const RACE_TIMEOUT_MIN = 75;
+const HERE_MS = 75_000;                 // a room seat counts as at the table if its page checked in this recently
+const BEAT_MS = 25_000;
+const STALE_BOARD_MS = 10 * 60_000;     // a half-picked board this old has flights that already landed
 
 /* =================== tiny helpers =================== */
 const $ = (id)=> document.getElementById(id);
@@ -438,7 +441,7 @@ async function trackNow(scope=false){
 let lineBusy = false;
 async function refreshLine(){
   if (G.phase !== "line" || lineBusy) return;
-  if (mode === "room" && mySeat !== G.turn) return;
+  if (mode === "room" && (mySeat !== G.turn || waitingFor())) return;
   lineBusy = true;
   try{ await refreshLineInner(); } finally { lineBusy = false; }
 }
@@ -490,9 +493,26 @@ function startPolling(){
 document.addEventListener("visibilitychange", ()=>{ if (!document.hidden && pollTimer) pollOnce(); });
 function stopPolling(){ if (pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
 
+// Last moment anybody was actually watching this race (this page, a saved solo race, or either seat in a room)
+let lastWatched = 0, resumeCheck = false, resumeMiss = 0;
+function watchedAt(){
+  return Math.max(lastWatched, G.race?.startedAt || 0, G.race?.watchedAt || 0, ...(mode === "room" ? [seenLocal.E, seenLocal.K] : []));
+}
 async function pollRace(){
+  if (!resumeCheck && Date.now() - watchedAt() > HERE_MS){ resumeCheck = true; resumeMiss = 0; }
   const t = await trackNow(true);
   const now = Date.now();
+  if (G.phase !== "racing") return;
+  if (resumeCheck){
+    // Nobody was looking for a while. Still both in the air? The race is still live, carry on.
+    // Either one down or gone? It landed while nobody watched, so we can't say who won.
+    if (t.E.feedDown || t.K.feedDown) return;
+    if (t.E.landed || t.K.landed || (!t.E.found || !t.K.found) && ++resumeMiss >= 3) return settle(null, "nobody was watching when it landed. Bets off.");
+    if (!t.E.found || !t.K.found) return;   // the feed blinks sometimes: look again before calling it
+    resumeCheck = false; resumeMiss = 0;
+  }
+  lastWatched = now;
+  if (mode === "solo"){ G.race = { ...G.race, watchedAt: now }; saveSolo(); }
   const status = {};
   for (const s of ["E","K"]){
     const p = t[s];
@@ -545,10 +565,11 @@ async function settle(winner, reason){
       payout = D.bagUp === loser ? 0 : Math.min(D.bet, bank[loser]);
       bank[winner] += payout; bank[loser] -= payout;
     }
-    const over = bank.E <= 0 || bank.K <= 0;
+    // no winner = no money moves, and a double or nothing (or the mailbag) rides on the next race
+    const over = !!winner && (bank.E <= 0 || bank.K <= 0);
     const bagLost = !!winner && D.bagUp === opp(winner);
-    const patch = { bank, don:null, bagUp:null, phase: over ? "over" : "done", result:{ winner, payout, reason, bagLost, at: Date.now() }, turn: opp(D.turn) };
-    if (D.bagUp) patch.bag = { ...(D.bag || { E:1, K:1 }), [D.bagUp]: 0 };   // one bailout per game, win or lose
+    const patch = { bank, don: winner ? null : (D.don || null), bagUp: winner ? null : (D.bagUp || null), phase: over ? "over" : "done", result:{ winner, payout, reason, bagLost, at: Date.now() }, turn: opp(D.turn) };
+    if (D.bagUp && winner) patch.bag = { ...(D.bag || { E:1, K:1 }), [D.bagUp]: 0 };   // one bailout per game, win or lose
     if (mode === "solo"){
       const st = { ...D.stats };
       if (winner === "K"){ st.w++; st.best = Math.max(st.best, payout); } else if (winner === "E") st.l++;
@@ -833,7 +854,8 @@ function render(){
 function renderBanner(){
   const who = picker();
   switch (G.phase){
-    case "airport": return setBanner(canPickAirport() ? "PICK AN AIRPORT" : `${shortName(G.turn)} IS PICKING`);
+    case "airport": if (waitingFor()) return setBanner("WAITING");
+      return setBanner(canPickAirport() ? "PICK AN AIRPORT" : `${shortName(G.turn)} IS PICKING`);
     case "loading": return setBanner("LOADING…");
     case "picking":
       if (!G.board?.flights?.length) return setBanner("");
@@ -847,9 +869,20 @@ let menuKey = "";
 function renderMenu(){
   const el = $("menu");
   const who = picker();
-  const key = JSON.stringify([G.phase, G.board?.updatedAt, G.picks.E?.hex, G.picks.K?.hex, G.odds, G.bet, G.result?.at, who, mySeat, G.bank, hot.at, hot.all, G.turn]);
+  const away = waitingFor();
+  const key = JSON.stringify([G.phase, G.board?.updatedAt, G.picks.E?.hex, G.picks.K?.hex, G.odds, G.bet, G.result?.at, who, mySeat, G.bank, hot.at, hot.all, G.turn, away, G.names]);
   if (key === menuKey) return;
   menuKey = key;
+
+  if (away){
+    // flights are live: a round only starts with both people at the table
+    const never = !room?.seats?.[away];
+    el.innerHTML = `<h2>WAITING FOR ${esc(never ? "YOUR FRIEND" : nameOf(away))}…</h2>
+      <div class="say-line">${never ? "SEND THE LINK." : "THEY STEPPED AWAY."} THE FLIGHTS ARE LIVE, SO THE ROUND STARTS WHEN YOU'RE BOTH HERE.</div>
+      <div class="row"><button class="nes go" id="inviteBtn">COPY THE LINK</button></div>`;
+    $("inviteBtn").onclick = copyInvite;
+    return;
+  }
 
   if (G.phase === "airport"){
     if (!canPickAirport()){ el.innerHTML = `<h2>${esc(nameOf(G.turn))} IS PICKING THE AIRPORT…</h2>`; return; }
@@ -959,18 +992,19 @@ function renderMenu(){
     const bagShot = G.phase === "over" && lostSeat && G.bank[lostSeat] <= 0 && (G.bag?.[lostSeat] ?? 1) > 0;
     const donAmt = lostSeat && isMine(lostSeat) && G.bank[w] > 0 && (G.phase === "done" || bagShot)
       ? Math.min((G.bet || 0) * 2, G.phase === "over" ? G.bank[w] : blindMax()) : 0;
-    el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}</div>
+    const rides = !w && G.don ? (G.bagUp ? " THE MAILBAG RIDES ON THE NEXT RACE." : ` ${money(G.don)} DOUBLE OR NOTHING RIDES ON THE NEXT RACE.`) : "";
+    el.innerHTML = `<h2>${head}</h2><div class="say-line">${esc((r.reason || "").toUpperCase())}${rides}</div>
       ${canNext ? `<div class="row"><button class="nes" id="newAptBtn" ${canPickAirport() ? "" : "hidden"}>NEW AIRPORT</button>
         ${donAmt > 0 ? `<button class="nes" id="donBtn">${bagShot ? "PUT UP THE MAILBAG: " : ""}DOUBLE OR NOTHING ${money(donAmt)}</button>` : ""}
         <button class="nes go" id="nextBtn">${btn}</button></div>` : ""}`;
     if (canNext && $("newAptBtn")) $("newAptBtn").onclick = async ()=>{
       if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", bag:{ E:1, K:1 } });
-      await commit({ don:null });
+      if (w) await commit({ don:null });
       backToAirports();
     };
     if (canNext) $("nextBtn").onclick = async ()=>{
       if (G.phase === "over") await commit({ bank:{ ...(mode === "solo" ? SOLO_START : ROOM_START) }, turn:"K", bag:{ E:1, K:1 } });
-      await commit({ don:null });
+      if (w) await commit({ don:null });
       newRound();
     };
     if ($("donBtn")) $("donBtn").onclick = async ()=>{
@@ -1012,6 +1046,58 @@ function raceTick(){
 }
 
 /* =================== rooms (Firestore, loaded only when used) =================== */
+// Presence: each seat's page checks in every 25s while it's on screen. We time check-ins by OUR clock
+// (when the new value arrived), so a friend's phone clock being off doesn't matter.
+let seenLocal = { E:0, K:0 }, lastSeenRaw = { E:null, K:null }, wasHere = null;
+function trackSeen(d, first){
+  for (const s of ["E","K"]){
+    const v = d.seen?.[s] || 0;
+    if (v === lastSeenRaw[s]) continue;
+    seenLocal[s] = !v ? 0 : first ? v : Date.now();
+    lastSeenRaw[s] = v;
+  }
+}
+const atTable = (s)=> mode !== "room" || (s === mySeat && !document.hidden) || Date.now() - seenLocal[s] < HERE_MS;
+// the seat we're waiting on before a round can start (null if we're good to go)
+function waitingFor(){
+  if (mode !== "room" || !mySeat || !["airport","loading","picking","line"].includes(G.phase)) return null;
+  return atTable(opp(mySeat)) ? null : opp(mySeat);
+}
+function beat(){
+  if (mode !== "room" || !room || !mySeat || document.hidden) return;
+  room.fb.updateDoc(room.ref, { [`seen.${mySeat}`]: Date.now() }).catch(()=>{});
+}
+// Somebody (re)joined the table. A half-picked board from before has flights that landed: deal fresh live ones.
+function freshenTable(){
+  if (!room || !mySeat || waitingFor()) return;
+  const old = Date.now() - (G.board?.updatedAt || 0) > STALE_BOARD_MS;
+  if ((G.phase === "picking" && old) || (G.phase === "loading" && old)){
+    commit({ phase:"airport", picks:{ E:null, K:null }, odds:null, race:null, result:null });
+    toast("Those flights are gone. Pick a fresh airport.", 4000);
+  }
+}
+const baseTitle = document.title;
+function presenceTick(){
+  if (mode !== "room" || !room) return;
+  const here = mySeat ? atTable(opp(mySeat)) : true;
+  if (wasHere !== null && here !== wasHere){
+    if (here){
+      toast(`${nameOf(opp(mySeat))} sat down.`);
+      if (document.hidden) document.title = `★ ${nameOf(opp(mySeat))} IS HERE`;
+      freshenTable();
+    }
+    render();
+  }
+  wasHere = here;
+  const both = room.seats.E && room.seats.K;
+  $("roomText").textContent = !mySeat ? `ROOM ${room.id}: BOTH SEATS TAKEN, YOU'RE WATCHING.`
+    : here ? `ROOM ${room.id}. ${nameOf(opp(mySeat))} IS HERE.` : `ROOM ${room.id}. ${both ? `${nameOf(opp(mySeat))} STEPPED AWAY.` : "WAITING FOR YOUR FRIEND…"}`;
+}
+document.addEventListener("visibilitychange", ()=>{ if (!document.hidden){ document.title = baseTitle; beat(); presenceTick(); } });
+addEventListener("pagehide", ()=>{ if (room && mySeat) room.fb.updateDoc(room.ref, { [`seen.${mySeat}`]: 0 }).catch(()=>{}); });
+setInterval(beat, BEAT_MS);
+setInterval(presenceTick, 5000);
+
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyDeL3u1VfeXIE6-_XNvT9EHmcmorVb-Pvk",
   authDomain: "diplomats-lounge.firebaseapp.com",
@@ -1083,6 +1169,7 @@ async function joinRoom(id, hint, creating=false){
   room.unsub = fb.onSnapshot(ref, (snap)=>{
     const d = snap.data(); if (!d) return;
     room.seats = d.seats || {};
+    trackSeen(d, first);
     const prevStart = G.race?.startedAt;
     G = { ...freshState("room"), ...d };
     if (G.race?.startedAt !== prevStart){ live = { E:null, K:null }; missSince = { E:null, K:null }; missCount = { E:0, K:0 }; hidePlanes(); }
@@ -1091,8 +1178,6 @@ async function joinRoom(id, hint, creating=false){
       if (!first && d.say.chat){ say(d.say.seat, d.say.text, null, true); logChat(d.say.seat, d.say.text); }
       lastSayTs = d.say.ts;
     }
-    const both = room.seats.E && room.seats.K;
-    $("roomText").textContent = mySeat ? `ROOM ${id}. ${both ? "YOUR FRIEND IS HERE." : "WAITING FOR YOUR FRIEND…"}` : `ROOM ${id}: BOTH SEATS TAKEN, YOU'RE WATCHING.`;
     $("roomChat").hidden = !mySeat;
     const ni = $("myName");
     if (mySeat && document.activeElement !== ni) ni.value = nameOf(mySeat);
@@ -1100,6 +1185,8 @@ async function joinRoom(id, hint, creating=false){
     // first visitor with an empty room deals the first board
     if (first && mySeat === G.turn && G.phase === "loading" && !G.board) commit({ phase:"airport" });
     if (first && creating){ say("E", "A friend, huh? Fine. Sit down, both of you."); }
+    presenceTick();
+    if (first){ beat(); freshenTable(); }
     first = false;
   }, (err)=>{ console.error("[DL] snapshot", err); toast("Lost the room connection. Reload to rejoin."); });
 }
@@ -1206,7 +1293,7 @@ function bootSolo(){
   lineTimer = setInterval(()=>{ if (G.phase === "line") refreshLine(); }, LINE_REFRESH_MS);
   setInterval(async ()=>{
     const controls = mode === "solo" || (mySeat && mySeat === G.turn);
-    if (G.phase !== "picking" || G.picks.E || G.picks.K || !controls || !G.board?.airport) return;
+    if (G.phase !== "picking" || G.picks.E || G.picks.K || !controls || !G.board?.airport || waitingFor()) return;
     if (Date.now() - (G.board.updatedAt||0) < 90_000) return;
     const b = await loadBoard(G.board.airport.iata);
     if (b && G.phase === "picking" && !G.picks.E && !G.picks.K){ await commit({ board:b }); render(); }
