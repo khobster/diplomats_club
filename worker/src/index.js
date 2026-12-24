@@ -9,7 +9,8 @@
  */
 
 const UA = "diplomats-lounge/2.0 (+https://khobster.github.io/diplomats_club/)";
-const ROUTE_TTL_S = 6 * 60 * 60;   // routes barely change within a day
+const ROUTE_HIT_MS = 3 * 24 * 3600_000;   // a callsign flies the same route day to day
+const ROUTE_MISS_MS = 6 * 3600_000;       // unknown callsigns get asked about again sooner
 const BOARD_TTL_S = 20;            // same airport within 20s gets the same board
 const TRACK_TTL_S = 4;
 const MAX_ROUTE_LOOKUPS = 36;      // stay well under the free plan's 50 subrequests
@@ -116,6 +117,7 @@ function json(body, status=200, maxAge=0){
   });
 }
 async function getJSON(url, timeoutMs=9000){
+  SUBS++;
   const ctrl = new AbortController();
   const t = setTimeout(()=>ctrl.abort(), timeoutMs);
   try{
@@ -134,6 +136,7 @@ let lastUpstream = null;
 const NEAR = new Map();
 let ENV = {};   // set per request/cron so the helpers can reach the relay settings
 function relay(params){
+  SUBS++;
   if (!ENV.RELAY_URL || !ENV.RELAY_KEY) return Promise.resolve({ _status: "no_relay" });
   const ctrl = new AbortController(), t = setTimeout(()=> ctrl.abort(), 8000);
   return fetch(`${ENV.RELAY_URL}?${new URLSearchParams(params)}`, { headers:{ "x-relay-key": ENV.RELAY_KEY }, signal: ctrl.signal })
@@ -141,6 +144,7 @@ function relay(params){
     .catch(e=> ({ _status: e?.name === "AbortError" ? "timeout" : "fetch_error" }))
     .finally(()=> clearTimeout(t));
 }
+let SUBS = 0;   // outbound requests this invocation (the free plan allows 50)
 async function aircraftNear(lat, lon, radiusNm, { backup = true } = {}){
   const key = `${lat},${lon},${radiusNm}`, hit = NEAR.get(key);
   if (hit && Date.now() - hit.at < 4000) return hit.val;
@@ -165,15 +169,36 @@ async function aircraftByHex(hex){
   return undefined; // both feeds down: unknown, not "gone"
 }
 
-/* Route lookup, memoized per isolate (Cache API is a no-op on workers.dev). Misses are cached too. */
-const ROUTES = new Map();
+/* Route lookup. Memoized per isolate AND kept in D1, so every lookup is remembered across isolates
+   and cron runs: the board and the hot scan mostly read routes instead of asking adsbdb. */
+const ROUTES = new Map(), NEW_ROUTES = new Map();
+const ROUTES_DDL = "CREATE TABLE IF NOT EXISTS routes (cs TEXT PRIMARY KEY, route TEXT, at INTEGER NOT NULL)";
+const routeFresh = (hit)=> hit && Date.now() - hit.at < (hit.route ? ROUTE_HIT_MS : ROUTE_MISS_MS);
+async function loadRoutes(env, list){
+  const want = [...new Set(list)].filter(cs=> !routeFresh(ROUTES.get(cs)));
+  for (let i = 0; i < want.length; i += 90){
+    const chunk = want.slice(i, i + 90);
+    try{
+      const rs = (await env.DB.prepare(`SELECT cs, route, at FROM routes WHERE cs IN (${chunk.map((_, j)=> "?" + (j + 1)).join(",")})`).bind(...chunk).all()).results || [];
+      for (const r of rs){ const hit = { at: r.at, route: r.route ? JSON.parse(r.route) : null }; if (routeFresh(hit)) ROUTES.set(r.cs, hit); }
+    }catch{ /* table not made yet: the first save creates it */ }
+  }
+}
+async function saveRoutes(env){
+  if (!NEW_ROUTES.size) return;
+  const up = env.DB.prepare("INSERT INTO routes (cs, route, at) VALUES (?1, ?2, ?3) ON CONFLICT(cs) DO UPDATE SET route = ?2, at = ?3");
+  const rows = [...NEW_ROUTES].map(([cs, v])=> up.bind(cs, v.route ? JSON.stringify(v.route) : null, v.at));
+  NEW_ROUTES.clear();
+  try{ await env.DB.batch([env.DB.prepare(ROUTES_DDL), ...rows]); }catch(e){ console.log("saveRoutes", e?.message); }
+}
 async function routeFor(callsign){
   const hit = ROUTES.get(callsign);
-  if (hit && Date.now() - hit.at < ROUTE_TTL_S * 1000) return { cached:true, route: hit.route };
+  if (routeFresh(hit)) return { cached:true, route: hit.route };
 
   let route = null;
   try{
     const d = await getJSON(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`, 6000);
+    if (d?._status && d._status !== 404) return { cached:false, route:null };   // adsbdb hiccup: don't remember a fake miss
     const fr = d?.response?.flightroute;
     if (fr?.origin?.iata_code && fr?.destination?.iata_code){
       route = {
@@ -190,11 +215,22 @@ async function routeFor(callsign){
 
   if (ROUTES.size > 5000) ROUTES.clear();
   ROUTES.set(callsign, { at: Date.now(), route });
+  NEW_ROUTES.set(callsign, { at: Date.now(), route });
   return { cached:false, route };
 }
 
+/* Route says this plane lands at iata, and the plane sits near the origin->destination line
+   (guards against stale or multi-leg callsign routes) */
+function arrivesAt(route, iata, ap, lat, lon, dist){
+  if (!route || route.dest.iata !== iata || route.origin.iata === iata) return false;
+  if (route.origin.lat == null) return true;
+  const od = nm(route.origin.lat, route.origin.lon, ap.lat, ap.lon);
+  const op = nm(route.origin.lat, route.origin.lon, lat, lon);
+  return op + dist <= od * 1.25 + 60;
+}
+
 /* ---------- /board ---------- */
-async function board(iata){
+async function board(iata, env){
   const ap = AIRPORTS[iata];
   if (!ap) return json({ error:"unknown_airport" }, 400);
 
@@ -214,10 +250,15 @@ async function board(iata){
     if (angleDiff(bearing(a.lat, a.lon, ap.lat, ap.lon), a.track ?? 0) > 75) continue;
     if ((a.baro_rate ?? 0) > 1200) continue;
     if (dist < 70 && alt > 28000) continue;
+    // same descent check as the hot scan: inside 100nm a real arrival is coming down, not cruising past
+    const agl = alt - (ap.elev || 0);
+    if (dist < 100 && agl > dist * 330 + 5000) continue;
+    if (dist < 100 && agl > 12000 && (a.baro_rate ?? 0) > -300) continue;
     const eta = estEtaMin(dist, gs);
-    if (eta < 6 || eta > 40) continue;
+    if (eta < 6 || eta > 32) continue;
     pre.push({ a, cs, dist, alt, gs, eta });
   }
+  await loadRoutes(env, pre.map(c=> c.cs));
 
   // Look at the most race-friendly ETAs first (8 to 25 min)
   pre.sort((x,y)=> Math.abs(x.eta-15) - Math.abs(y.eta-15));
@@ -233,13 +274,7 @@ async function board(iata){
     }));
     for (const { c, route, cached } of results){
       if (!cached) lookups++;
-      if (!route || route.dest.iata !== iata || route.origin.iata === iata) continue;
-      // Stale/multi-leg guard: plane must sit near the origin->destination line
-      if (route.origin.lat != null){
-        const od = nm(route.origin.lat, route.origin.lon, ap.lat, ap.lon);
-        const op = nm(route.origin.lat, route.origin.lon, c.a.lat, c.a.lon);
-        if (op + c.dist > od * 1.25 + 60) continue;
-      }
+      if (!arrivesAt(route, iata, ap, c.a.lat, c.a.lon, c.dist)) continue;
       flights.push({
         hex: c.a.hex.toLowerCase(),
         callsign: c.cs,
@@ -258,6 +293,7 @@ async function board(iata){
   }
 
   flights.sort((x,y)=> x.etaMin - y.etaMin);
+  await saveRoutes(env);
   return json({
     airport: { iata, ...ap },
     updatedAt: Date.now(),
@@ -330,7 +366,7 @@ async function hotOne(iata){
   let lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/80`, 9000);
   if (!Array.isArray(lol?.ac)){ const fi = await relay({ lat: ap.lat, lon: ap.lon, dist: 80 }); if (Array.isArray(fi?.ac)) lol = fi; }   // backup feed
   if (!Array.isArray(lol?.ac)) return { iata, down: lol?._status ?? "bad_shape" };
-  const etas = [];
+  const cands = [];
   for (const a of lol.ac){
     const cs = (a.flight || "").trim();
     if (!/^[A-Z]{3}\d{1,4}[A-Z]{0,2}$/.test(cs) || a.lat == null || a.alt_baro === "ground") continue;
@@ -344,8 +380,14 @@ async function hotOne(iata){
     if (agl > 12000 && (a.baro_rate ?? 0) > -300) continue;
     if (angleDiff(bearing(a.lat, a.lon, ap.lat, ap.lon), a.track ?? 0) > 75) continue;
     const eta = estEtaMin(dist, gs);
-    if (eta >= RACE_MIN && eta <= RACE_MAX) etas.push(eta);
+    if (eta >= RACE_MIN && eta <= RACE_MAX) cands.push({ cs, eta, lat: a.lat, lon: a.lon, dist });
   }
+  return { iata, cands };
+}
+// Only planes whose route really ends here count, so the picker never promises races the board can't deal
+function raceStats(iata, cands){
+  const ap = AIRPORTS[iata];
+  const etas = cands.filter(c=> arrivesAt(ROUTES.get(c.cs)?.route, iata, ap, c.lat, c.lon, c.dist)).map(c=> c.eta);
   etas.sort((x,y)=> x - y);
   // count separate races, not overlapping pairs: walk the arrivals and pair off neighbors within a minute
   let races = 0, close = 0, tight = null;
@@ -361,6 +403,7 @@ async function hotOne(iata){
 // one row per airport; the table is created on first use
 const HOT_DDL = "CREATE TABLE IF NOT EXISTS hot (iata TEXT PRIMARY KEY, row TEXT NOT NULL, at INTEGER NOT NULL)";
 async function scanSlice(env, slice){
+  SUBS = 0;
   const codes = Object.keys(AIRPORTS).sort().filter((_, i)=> i % 10 === slice);
   const out = {}, queue = codes.slice();
   await Promise.all(Array.from({ length:2 }, async ()=>{ while (queue.length){ const c = queue.shift(); out[c] = await hotOne(c); } }));
@@ -371,7 +414,15 @@ async function scanSlice(env, slice){
     await new Promise(r=> setTimeout(r, wait));
     for (const c of retry){ out[c] = await hotOne(c); budget--; }
   }
-  const ok = Object.values(out).filter(r=> !r.down);
+  // verify destinations: known routes come from D1, the rest of this run's request budget goes to adsbdb
+  const scanned = Object.values(out).filter(r=> !r.down);
+  await loadRoutes(env, scanned.flatMap(r=> r.cands.map(c=> c.cs)));
+  const unknown = [], seen = new Set();
+  for (let i = 0; scanned.some(r=> i < r.cands.length); i++)     // take turns so every airport gets some
+    for (const r of scanned){ const c = r.cands[i]; if (c && !seen.has(c.cs) && !routeFresh(ROUTES.get(c.cs))){ seen.add(c.cs); unknown.push(c.cs); } }
+  while (unknown.length && SUBS < 46) await Promise.all(unknown.splice(0, Math.min(4, 46 - SUBS)).map(routeFor));
+  await saveRoutes(env);
+  const ok = scanned.map(r=> raceStats(r.iata, r.cands));
   const up = env.DB.prepare("INSERT INTO hot (iata, row, at) VALUES (?1, ?2, ?3) ON CONFLICT(iata) DO UPDATE SET row = ?2, at = ?3");
   await env.DB.batch([env.DB.prepare(HOT_DDL), ...ok.map(r=> up.bind(r.iata, JSON.stringify(r), r.at))]);
   return out;
@@ -395,7 +446,7 @@ export default {
     const url = new URL(req.url);
     const iata = (url.searchParams.get("airport") || "").toUpperCase();
     try{
-      if (url.pathname === "/board") return await board(iata);
+      if (url.pathname === "/board") return await board(iata, env);
       if (url.pathname === "/track"){
         const hexes = (url.searchParams.get("hex") || "").toLowerCase().split(",").filter(h=>/^[0-9a-f]{6}$/.test(h));
         if (!hexes.length) return json({ error:"no_hex" }, 400);
