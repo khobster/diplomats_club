@@ -361,10 +361,15 @@ async function track(iata, hexes, scope=false){
    so the picker loads instantly. Same physical arrival filter as the board, no route lookups.
    "Competitive" means neck and neck: two arrivals in the race window landing within a minute. */
 const RACE_MIN = 8, RACE_MAX = 22;
+// Smaller airports get fewer arrivals, so they look further out (planes up to ~30 min away) to find a race.
+// The big hubs keep the tight window: plenty of traffic, and a wide sweep there is a heavy payload.
+const HUBS = new Set(["ATL","DFW","DEN","ORD","LAX","JFK","LGA","EWR","LAS","MCO","MIA","CLT","SEA","PHX","SFO","IAH","BOS","MSP","DTW","PHL","YYZ","LHR","CDG","AMS","FRA","MAD"]);
+const SMALL_MAX = 30, SMALL_RADIUS = 160;
 async function hotOne(iata){
   const ap = AIRPORTS[iata];
-  let lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/80`, 9000);
-  if (!Array.isArray(lol?.ac)){ const fi = await relay({ lat: ap.lat, lon: ap.lon, dist: 80 }); if (Array.isArray(fi?.ac)) lol = fi; }   // backup feed
+  const hub = HUBS.has(iata), radius = hub ? 80 : SMALL_RADIUS, maxEta = hub ? RACE_MAX : SMALL_MAX;
+  let lol = await getJSON(`https://api.adsb.lol/v2/point/${ap.lat}/${ap.lon}/${radius}`, 9000);
+  if (!Array.isArray(lol?.ac)){ const fi = await relay({ lat: ap.lat, lon: ap.lon, dist: radius }); if (Array.isArray(fi?.ac)) lol = fi; }   // backup feed
   if (!Array.isArray(lol?.ac)) return { iata, down: lol?._status ?? "bad_shape" };
   const cands = [];
   for (const a of lol.ac){
@@ -376,11 +381,12 @@ async function hotOne(iata){
     if (dist < 12) continue;
     // on a real descent profile for THIS field (roughly 3 miles per 1,000 ft), not cruising past it
     const agl = alt - (ap.elev || 0);
-    if (agl > dist * 330 + 5000) continue;
-    if (agl > 12000 && (a.baro_rate ?? 0) > -300) continue;
+    // far out (smaller airports only) an arrival can still be cruising; its route check sorts it out
+    if (dist < 100 && agl > dist * 330 + 5000) continue;
+    if (dist < 100 && agl > 12000 && (a.baro_rate ?? 0) > -300) continue;
     if (angleDiff(bearing(a.lat, a.lon, ap.lat, ap.lon), a.track ?? 0) > 75) continue;
     const eta = estEtaMin(dist, gs);
-    if (eta >= RACE_MIN && eta <= RACE_MAX) cands.push({ cs, eta, lat: a.lat, lon: a.lon, dist });
+    if (eta >= RACE_MIN && eta <= maxEta) cands.push({ cs, eta, lat: a.lat, lon: a.lon, dist });
   }
   return { iata, cands };
 }

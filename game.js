@@ -27,6 +27,8 @@ const BUSY = ["JFK","ATL","ORD","DFW","LAX","DEN","CLT","LAS","EWR","MCO","SEA",
 const METRO = { JFK:"NYC", LGA:"NYC", EWR:"NYC", DCA:"WAS", IAD:"WAS", BWI:"WAS", ORD:"CHI", MDW:"CHI", MIA:"SFL", FLL:"SFL",
   SFO:"BAY", OAK:"BAY", SJC:"BAY", DFW:"DAL", DAL:"DAL", IAH:"HOU", HOU:"HOU", LAX:"LA", SNA:"LA" };
 const SUGGEST = 4;
+// The big hubs. Everything else is a smaller airport, and one suggestion is saved for the best of those.
+const HUBS = new Set(["ATL","DFW","DEN","ORD","LAX","JFK","LGA","EWR","LAS","MCO","MIA","CLT","SEA","PHX","SFO","IAH","BOS","MSP","DTW","PHL","YYZ","LHR","CDG","AMS","FRA","MAD"]);
 
 const SOLO_START = { E: 2500, K: 1000 };   // Earl has deep pockets
 const ROOM_START = { E: 1000, K: 1000 };
@@ -364,6 +366,14 @@ async function loadHot(){
       if (r.n < 2 || pick.length >= SUGGEST) continue;
       const m = METRO[r.iata] || r.iata; if (seen.has(m)) continue;
       seen.add(m); pick.push(r);
+    }
+    // save the last spot for the best smaller airport with a real race on (or two planes close together)
+    if (!pick.some(r=> !HUBS.has(r.iata))){
+      const small = rows.find(r=> !HUBS.has(r.iata) && r.n >= 2 && (r.races > 0 || r.close > 0) && !pick.slice(0, SUGGEST - 1).some(p=> (METRO[p.iata] || p.iata) === (METRO[r.iata] || r.iata)));
+      if (small){
+        if (pick.length >= SUGGEST){ const out = pick.pop(); seen.delete(METRO[out.iata] || out.iata); }
+        seen.add(METRO[small.iata] || small.iata); pick.push(small);
+      }
     }
     // a scan the feed partly refused can come back thin: top up with big hubs, which always have traffic
     for (const c of BUSY){
